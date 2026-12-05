@@ -1,5 +1,6 @@
 # GloBird Integration for Home Assistant
 
+<!-- ha-marketplace:exclude-start -->
 <!-- BADGES:START -->
 [![Marketplace and HACS](https://img.shields.io/badge/Marketplace%20%7C%20HACS-Default-orange.svg)](https://www.hacs.xyz/docs/marketplace/)
 [![GitHub Last Commit](https://img.shields.io/github/last-commit/tinkerologie/ha-globird)](https://github.com/tinkerologie/ha-globird/commits/main)
@@ -7,6 +8,7 @@
 [![codecov](https://codecov.io/gh/tinkerologie/ha-globird/graph/badge.svg)](https://codecov.io/gh/tinkerologie/ha-globird)
 [![License](https://img.shields.io/github/license/tinkerologie/ha-globird)](./LICENSE)
 <!-- BADGES:END -->
+<!-- ha-marketplace:exclude-end -->
 
 The **GloBird** custom integration connects your [GloBird Energy](https://www.globirdenergy.com.au/) Australian electricity and gas customer portal account to Home Assistant. It retrieves account balances, invoices, smart/basic meter electricity usage (`E1` grid import and `B1` solar feed-in export), gas meter readings, daily costs, solar export credits, ZeroHero status, and local weather observations, and integrates directly with the **Home Assistant Energy Dashboard**.
 
@@ -25,6 +27,7 @@ The **GloBird** custom integration connects your [GloBird Energy](https://www.gl
 
 ---
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
 ### Option 1: HACS (Recommended)
@@ -53,6 +56,7 @@ sha256sum -c SHA256SUMS
 Keep `SHA256SUMS` in the same folder as the zip. On macOS, use `shasum -a 256 -c SHA256SUMS`.
 
 ---
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration Parameters
 
@@ -191,11 +195,13 @@ The Repairs issue clears after the old statistics are deleted and Home Assistant
 
 ---
 
+<!-- ha-marketplace:exclude-start -->
 ## Removing the Integration
 
 1. Go to **Settings > Devices & Services** and select **GloBird**.
 2. Click the three-dot menu next to your GloBird config entry and choose **Delete**.
 3. If installed via HACS, open **HACS > GloBird > Remove** and restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
 
 
 ## Dashboard cards
