@@ -27,7 +27,7 @@ from .client import (
     build_usage_summary,
     build_weather_summary,
     extract_accounts_and_services,
-    select_meter_for_service,
+    select_meters_for_service,
     service_id,
 )
 from .const import (
@@ -343,6 +343,63 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return stale
             raise UpdateFailed(f"Unable to fetch GloBird data: {err}") from err
 
+    async def _fetch_usage(
+        self,
+        *,
+        identifier: str,
+        account_service_id: Any,
+        meters: list[dict[str, Any]],
+        is_gas_service: bool,
+        cache: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Fetch usage for each meter and merge the rows into one payload.
+
+        A single meter's payload is returned unchanged. With several meters,
+        a failed request falls back to the cached merged payload so a missing
+        meter does not drop its registers until the next refresh; without a
+        cached payload the meters that did respond are merged.
+        """
+        days = DEFAULT_GAS_READING_DAYS if is_gas_service else DEFAULT_USAGE_DAYS
+
+        def request(meter: dict[str, Any]) -> Callable[[], Awaitable[dict[str, Any]]]:
+            meter_type = str(meter.get("meterReadType") or "").lower()
+            return lambda: self.client.get_usage(
+                identifier=identifier,
+                serial_number=str(meter.get("serialNumber")),
+                account_service_id=account_service_id,
+                is_smart=not is_gas_service and meter_type != "basic",
+                days=days,
+            )
+
+        if len(meters) == 1:
+            return await self._fetch_optional("usage", request(meters[0]), cache)
+
+        payloads: list[dict[str, Any]] = []
+        failed = False
+        for meter in meters:
+            payload = await self._fetch_optional("usage", request(meter), {})
+            if isinstance(payload, dict):
+                payloads.append(payload)
+            else:
+                failed = True
+
+        cached_usage = cache.get("usage")
+        if failed and isinstance(cached_usage, dict):
+            return cached_usage
+        if not payloads:
+            return None
+
+        rows: list[Any] = []
+        for payload in payloads:
+            data = payload.get("data")
+            if isinstance(data, list):
+                rows.extend(data)
+        return {
+            "data": rows,
+            "message": None,
+            "success": all(payload.get("success", True) for payload in payloads),
+        }
+
     async def _fetch_service_detail(
         self,
         service: dict[str, Any],
@@ -368,27 +425,27 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if not isinstance(service_meters, dict):
             service_meters = meters_payload
-        meter = select_meter_for_service(service, service_meters)
-        serial_number = meter.get("serialNumber") if meter else None
+        meters = select_meters_for_service(service, service_meters)
+        meter = meters[0] if meters else None
         meter_read_type = str(meter.get("meterReadType") or "" if meter else "")
         is_smart = not is_gas_service and meter_read_type.lower() != "basic"
 
+        # Gas readings are one meter's index. Electricity usage is fetched
+        # from every usable meter, since a site can have several (for example
+        # a time-of-use meter and a separate controlled-load meter).
+        usage_meters = [
+            row
+            for row in (meters[:1] if is_gas_service else meters)
+            if row.get("serialNumber")
+        ]
         usage = None
-        if identifier and serial_number:
-            usage = await self._fetch_optional(
-                "usage",
-                lambda: self.client.get_usage(
-                    identifier=str(identifier),
-                    serial_number=str(serial_number),
-                    account_service_id=account_service_id,
-                    is_smart=is_smart,
-                    days=(
-                        DEFAULT_GAS_READING_DAYS
-                        if is_gas_service
-                        else DEFAULT_USAGE_DAYS
-                    ),
-                ),
-                cache,
+        if identifier and usage_meters:
+            usage = await self._fetch_usage(
+                identifier=str(identifier),
+                account_service_id=account_service_id,
+                meters=usage_meters,
+                is_gas_service=is_gas_service,
+                cache=cache,
             )
 
         cost = None
@@ -425,6 +482,7 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "service": service,
             "status": service_status,
             "meter": meter,
+            "meters": meters,
             "read_meters": service_meters,
             "usage": usage,
             "usage_summary": usage_summary,

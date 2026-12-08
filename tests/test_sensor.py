@@ -2553,3 +2553,29 @@ def test_cost_total_imports_each_charge_category(monkeypatch: Any) -> None:
         {"category": "SUPPLY", "statistic_id": f"{base}_supply"},
         {"category": "ZEROHERO Credit", "statistic_id": f"{base}_zerohero_credit"},
     ]
+
+
+def test_meter_info_lists_every_meter_and_handles_older_cached_data() -> None:
+    """Meter Info exposes all usable meters, falling back to the single meter."""
+    service = {"accountServiceId": 810965, "serviceType": "Power"}
+    first = {"serialNumber": "controlled-load", "meterReadType": "SMART"}
+    second = {"serialNumber": "time-of-use", "meterReadType": "SMART"}
+
+    def meter_info(detail: dict[str, Any]) -> Any:
+        class FakeCoordinator:
+            data = {"service_data": {"810965": detail}}
+
+        return sensor.GloBirdMeterInfoSensor(
+            FakeCoordinator(), types.SimpleNamespace(entry_id="entry-1"), service
+        )
+
+    current = meter_info(
+        {"service": service, "meter": first, "meters": [first, second]}
+    )
+    assert current.native_value == "SMART"
+    assert current.extra_state_attributes["meter"] == first
+    assert current.extra_state_attributes["meters"] == [first, second]
+
+    cached = meter_info({"service": service, "meter": first})
+    assert cached.extra_state_attributes["meters"] == [first]
+    assert meter_info({"service": service}).extra_state_attributes["meters"] == []

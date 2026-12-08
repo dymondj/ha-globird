@@ -1294,7 +1294,13 @@ class GloBirdMeterInfoSensor(GloBirdServiceBaseSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return meter attributes."""
         attrs = self._service_attrs()
-        attrs["meter"] = self._service_detail().get("meter")
+        detail = self._service_detail()
+        attrs["meter"] = detail.get("meter")
+        # Every usable meter of the service; older cached data has only "meter".
+        meters = detail.get("meters")
+        if not isinstance(meters, list):
+            meters = [attrs["meter"]] if attrs["meter"] else []
+        attrs["meters"] = meters
         return attrs
 
 

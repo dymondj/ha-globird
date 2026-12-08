@@ -46,6 +46,7 @@ cost_attributes = api.cost_attributes
 extract_accounts_and_services = api.extract_accounts_and_services
 redact_sensitive = api.redact_sensitive
 select_meter_for_service = api.select_meter_for_service
+select_meters_for_service = api.select_meters_for_service
 usage_attributes = api.usage_attributes
 
 
@@ -1690,3 +1691,132 @@ def load_tests(
     ):
         suite.addTest(unittest.FunctionTestCase(test_func))
     return suite
+
+
+def test_select_meters_returns_every_usable_meter_in_portal_order() -> None:
+    """A site with a controlled-load meter listed first still reads its TOU meter."""
+    payload = {
+        "data": [
+            {
+                "siteIdentifier": "NMI-1",
+                "serialNumber": "controlled-load",
+                "meterReadType": "SMART",
+                "serialStatus": "Energized",
+            },
+            {
+                "siteIdentifier": "NMI-1",
+                "serialNumber": "time-of-use",
+                "meterReadType": "SMART",
+                "serialStatus": "Energized",
+            },
+            {
+                "siteIdentifier": "NMI-1",
+                "serialNumber": "old-meter",
+                "meterReadType": "SMART",
+                "serialStatus": "Removed",
+            },
+            {
+                "siteIdentifier": "NMI-2",
+                "serialNumber": "other-site",
+                "meterReadType": "SMART",
+                "serialStatus": "Energized",
+            },
+        ]
+    }
+    service = {"siteIdentifier": "NMI-1"}
+
+    meters = select_meters_for_service(service, payload)
+
+    assert [meter["serialNumber"] for meter in meters] == [
+        "controlled-load",
+        "time-of-use",
+    ]
+    selected = select_meter_for_service(service, payload)
+    assert selected is not None
+    assert selected["serialNumber"] == "controlled-load"
+
+
+def test_select_meters_ranks_dedupes_and_falls_back_to_best_meter() -> None:
+    """Rows repeating a serial are read once; with no usable meter keep the best."""
+    meters = select_meters_for_service(
+        {},
+        {
+            "data": [
+                {
+                    "serialNumber": "basic",
+                    "meterReadType": "BASIC",
+                    "serialStatus": "Active",
+                },
+                {
+                    "serialNumber": "smart",
+                    "meterReadType": "SMART",
+                    "serialStatus": "Active",
+                    "suffix": "E1",
+                },
+                {
+                    "serialNumber": "smart",
+                    "meterReadType": "SMART",
+                    "serialStatus": "Active",
+                    "suffix": "B1",
+                },
+                {"meterReadType": "SMART", "serialStatus": "Active"},
+            ]
+        },
+    )
+    assert [(meter.get("serialNumber"), meter.get("suffix")) for meter in meters] == [
+        ("smart", "E1"),
+        (None, None),
+        ("basic", None),
+    ]
+
+    inactive = select_meters_for_service(
+        {},
+        {
+            "data": [
+                {
+                    "serialNumber": "removed-basic",
+                    "meterReadType": "BASIC",
+                    "serialStatus": "Removed",
+                },
+                {
+                    "serialNumber": "removed-smart",
+                    "meterReadType": "SMART",
+                    "serialStatus": "Removed",
+                },
+            ]
+        },
+    )
+    assert [meter["serialNumber"] for meter in inactive] == ["removed-smart"]
+    assert select_meters_for_service({}, None) == []
+    assert select_meters_for_service({}, {"data": []}) == []
+
+
+def test_usage_summary_keeps_identical_intervals_from_different_meters() -> None:
+    """Two meters' E1 channels are separate even when their arrays match."""
+    usage = build_usage_summary(
+        {
+            "data": [
+                {
+                    "readDate": "2026/12/01",
+                    "usage": 1.0,
+                    "suffix": "E1",
+                    "serial": "meter-a",
+                    "chargeType": "Peak Usage",
+                    "chargeCategoryCode": "USAGE",
+                    "usageArray": [0.5, 0.5],
+                },
+                {
+                    "readDate": "2026/12/01",
+                    "usage": 1.0,
+                    "suffix": "E1",
+                    "serial": "meter-b",
+                    "chargeType": "Peak Usage",
+                    "chargeCategoryCode": "USAGE",
+                    "usageArray": [0.5, 0.5],
+                },
+            ]
+        }
+    )
+
+    assert usage["latest_day_usage"] == 2.0
+    assert usage["latest_intervals"] == [1.0, 1.0]

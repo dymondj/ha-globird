@@ -429,11 +429,19 @@ def _meter_type_rank(meter: dict[str, Any]) -> int:
     return 0
 
 
-def select_meter_for_service(
+def select_meters_for_service(
     service: dict[str, Any],
     meters_payload: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Select the best available meter row for a service."""
+) -> list[dict[str, Any]]:
+    """Return every usable meter row of a service, best first.
+
+    A site can have more than one meter, for example a main time-of-use meter
+    and a separate controlled-load meter, and the portal returns usage for
+    one meter serial at a time. Meters the portal marks inactive are left
+    out unless no meter is usable, in which case the best one is returned
+    alone. Rows that repeat a serial number (one row per register) keep only
+    the best-ranked row. Equivalent meters keep the portal's order.
+    """
     raw = _payload_data(meters_payload)
 
     # API may return the list directly or wrapped in a nested dict
@@ -447,10 +455,10 @@ def select_meter_for_service(
                 meters = val
                 break
     else:
-        return None
+        return []
 
     if not meters:
-        return None
+        return []
 
     identifier = str(service.get("siteIdentifier") or "")
     if identifier:
@@ -463,16 +471,35 @@ def select_meter_for_service(
             meters = matched
         elif any(m.get("siteIdentifier") or m.get("nmi") for m in meters):
             # Do not attach another service's identified meter to this service.
-            return None
+            return []
 
-    return max(
-        enumerate(meters),
-        key=lambda item: (
-            _meter_status_rank(item[1]),
-            _meter_type_rank(item[1]),
-            -item[0],
-        ),
-    )[1]
+    ranked = sorted(
+        meters,
+        key=lambda meter: (-_meter_status_rank(meter), -_meter_type_rank(meter)),
+    )
+    usable = [meter for meter in ranked if _meter_status_rank(meter) > 0]
+    if not usable:
+        return ranked[:1]
+
+    selected: list[dict[str, Any]] = []
+    seen_serials: set[str] = set()
+    for meter in usable:
+        serial = str(meter.get("serialNumber") or "").strip()
+        if serial:
+            if serial in seen_serials:
+                continue
+            seen_serials.add(serial)
+        selected.append(meter)
+    return selected
+
+
+def select_meter_for_service(
+    service: dict[str, Any],
+    meters_payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Select the best available meter row for a service."""
+    meters = select_meters_for_service(service, meters_payload)
+    return meters[0] if meters else None
 
 
 def _build_register_summary(
@@ -485,8 +512,9 @@ def _build_register_summary(
     time-of-use period's value.
 
     The portal repeats the meter channel's full-day ``usageArray`` on every
-    row of that channel (suffix), so identical arrays for the same day and
-    suffix are summed once. Arrays that differ are summed element-wise.
+    row of that channel (meter serial and suffix), so identical arrays for
+    the same day and channel are summed once. Arrays that differ are summed
+    element-wise.
     """
     if not rows:
         return {
@@ -517,7 +545,11 @@ def _build_register_summary(
         arr = row.get("usageArray")
         if not isinstance(arr, list) or not arr:
             continue
-        channel = str(row.get("suffix") or "").strip().upper()
+        # Rows from different meters can share a suffix (E1 on two meters).
+        channel = (
+            str(row.get("serial") or "").strip(),
+            str(row.get("suffix") or "").strip().upper(),
+        )
         seen = by_date[d]["arrays"].setdefault(channel, [])
         if arr in seen:
             continue

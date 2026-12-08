@@ -13,6 +13,7 @@ This project uses Home Assistant's calendar versioning scheme (`YYYY.M.P`, for e
 ### Fixed
 
 - Codecov uploads on same-repository Dependabot pull requests now authenticate with OIDC ([#47](https://github.com/tinkerologie/ha-globird/issues/47)).
+- Electricity usage is read from every usable meter of a service, not only the first one the portal lists. On sites with a separate controlled-load meter listed first, usage came only from that meter, so general import, solar export and the time-of-use register sensors stayed empty. Meters the portal marks inactive are still skipped, gas still reads one meter, and if one meter's request fails the previous combined usage is kept until the next refresh. Daily intervals from different meters are no longer merged when two meters report the same register with identical readings. *Meter Info* lists every meter in a new `meters` attribute, and diagnostics report `meter_count`.
 
 ## [2026.11.0] - 2026-11-11
 

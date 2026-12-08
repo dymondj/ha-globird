@@ -122,6 +122,10 @@ def test_diagnostics_omits_portal_identifiers_in_values_and_keys() -> None:
             canaries["accountServiceId"]: {
                 "service": canaries,
                 "meter": {"serialNumber": canaries["serialNumber"]},
+                "meters": [
+                    {"serialNumber": canaries["serialNumber"]},
+                    {"serialNumber": "second-meter-canary"},
+                ],
                 "usage": {
                     "data": [
                         {
@@ -192,6 +196,7 @@ def test_diagnostics_omits_portal_identifiers_in_values_and_keys() -> None:
     ]
     assert list(projected["service_data"]) == ["service_1", "service_2"]
     assert projected["service_data"]["service_1"]["has_meter"] is True
+    assert projected["service_data"]["service_1"]["meter_count"] == 2
     assert projected["service_data"]["service_1"]["weather_summary"]["daily"] == [
         {"dateAsDate": "2026-05-01", "obMinTemp": 17}
     ]

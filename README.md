@@ -132,7 +132,7 @@ The daily `globird:` statistics are imported again on every refresh for the last
 
 ### Service-Level Sensors (Electricity & Gas)
 - **Service Status** (`diagnostic`) — Portal status (e.g. `Switched`, `PendingSwitchResults`, `Active`).
-- **Meter Info** (`diagnostic`) — Selected meter read type (`SMART` / `BASIC`) and serial metadata.
+- **Meter Info** (`diagnostic`) — Selected meter read type (`SMART` / `BASIC`) and serial metadata. The `meters` attribute lists every usable meter of the service; electricity usage is read from all of them.
 - **Latest Data Date** & **Latest Data Status** (`diagnostic`) — Readiness state (`ready`, `waiting_for_cost`, `waiting_for_usage`, `no_data`).
 - **Recent Usage Total** & **Latest Day Usage** (`kWh`, `energy`, `total`) — General grid import usage (`E1`), without reward/add-on tracking rows and without controlled load.
 - **Recent Solar Export Total** & **Latest Day Solar Export** (`kWh`, `energy`, `total`) — Solar feed-in export (`B1`), without add-on tracking rows such as *Super Export top up*.

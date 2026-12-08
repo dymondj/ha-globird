@@ -25,6 +25,7 @@ from .client import (
     extract_accounts_and_services,
     redact_sensitive,
     select_meter_for_service,
+    select_meters_for_service,
     service_id,
     usage_attributes,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "extract_accounts_and_services",
     "redact_sensitive",
     "select_meter_for_service",
+    "select_meters_for_service",
     "service_id",
     "usage_attributes",
 ]

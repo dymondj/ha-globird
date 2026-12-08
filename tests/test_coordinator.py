@@ -634,3 +634,163 @@ def test_parse_daily_poll_start_time_and_weather_fetch() -> None:
         )
     )
     assert detail["weather_summary"]["latest_max_temp"] == 20
+
+
+def _two_meter_read_meters() -> dict[str, Any]:
+    """Return a site whose controlled-load meter is listed before its TOU meter."""
+    return {
+        "data": [
+            {
+                "siteIdentifier": "NMI-POWER",
+                "serialNumber": "controlled-load",
+                "meterReadType": "SMART",
+                "serialStatus": "Energized",
+            },
+            {
+                "siteIdentifier": "NMI-POWER",
+                "serialNumber": "time-of-use",
+                "meterReadType": "SMART",
+                "serialStatus": "Energized",
+            },
+        ]
+    }
+
+
+def _usage_row(
+    serial: str, suffix: str, charge_type: str, category: str, usage: float
+) -> dict[str, Any]:
+    return {
+        "readDate": "2026/12/01",
+        "usage": usage,
+        "suffix": suffix,
+        "serial": serial,
+        "chargeType": charge_type,
+        "chargeCategoryCode": category,
+        "usageArray": [usage],
+    }
+
+
+_METER_USAGE: dict[str, list[dict[str, Any]]] = {
+    "controlled-load": [
+        _usage_row("controlled-load", "E3", "Controlled Load", "CONTROL", 0.0)
+    ],
+    "time-of-use": [
+        _usage_row("time-of-use", "E1", "Peak Usage", "USAGE", 1.5),
+        _usage_row("time-of-use", "E1", "Offpeak Usage", "USAGE", 4.0),
+        _usage_row("time-of-use", "B1", "Feed in (4pm-11pm)", "SOLAR", 0.5),
+        _usage_row("time-of-use", "B1", "Feed in (11pm-4pm)", "SOLAR", 2.0),
+    ],
+}
+
+
+class _TwoMeterClient:
+    def __init__(self, failing: set[str] | None = None) -> None:
+        self.failing = failing or set()
+        self.usage_calls: list[dict[str, Any]] = []
+
+    async def get_read_meters(self, **_kwargs: Any) -> dict[str, Any]:
+        return _two_meter_read_meters()
+
+    async def get_usage(self, **kwargs: Any) -> dict[str, Any]:
+        self.usage_calls.append(kwargs)
+        serial = kwargs["serial_number"]
+        if serial in self.failing:
+            raise RuntimeError(f"usage unavailable for {serial}")
+        return {"data": _METER_USAGE[serial], "message": None, "success": True}
+
+    async def get_cost_detail(self, **_kwargs: Any) -> dict[str, Any]:
+        return {"data": [], "success": True}
+
+
+def _fetch_two_meter_detail(
+    client: _TwoMeterClient, cache: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    instance = object.__new__(coordinator.GloBirdCoordinator)
+    instance.client = client
+    return asyncio.run(
+        instance._fetch_service_detail(
+            {
+                "accountServiceId": 12,
+                "siteIdentifier": "NMI-POWER",
+                "serviceType": "Power",
+            },
+            None,
+            None,
+            cache or {},
+        )
+    )
+
+
+def test_electricity_usage_is_read_from_every_meter() -> None:
+    """A TOU meter listed after a controlled-load meter still provides its windows."""
+    client = _TwoMeterClient()
+    detail = _fetch_two_meter_detail(client)
+
+    assert [call["serial_number"] for call in client.usage_calls] == [
+        "controlled-load",
+        "time-of-use",
+    ]
+    assert all(call["is_smart"] for call in client.usage_calls)
+    assert detail["meter"]["serialNumber"] == "controlled-load"
+    assert [meter["serialNumber"] for meter in detail["meters"]] == [
+        "controlled-load",
+        "time-of-use",
+    ]
+    assert len(detail["usage"]["data"]) == 5
+    assert detail["usage"]["success"] is True
+
+    summary = detail["usage_summary"]
+    assert summary["total_usage"] == 5.5
+    assert summary["total_export"] == 2.5
+    assert summary["total_controlled_load"] == 0.0
+    window_sensors = sorted(
+        register["key"]
+        for register in summary["registers"]
+        if register["register_sensor"]
+    )
+    assert window_sensors == [
+        "B1-Feed in (11pm-4pm)",
+        "B1-Feed in (4pm-11pm)",
+        "E1-Offpeak Usage",
+        "E1-Peak Usage",
+    ]
+
+
+def test_failed_meter_falls_back_to_cached_merged_usage() -> None:
+    """One meter failing keeps the previous merged payload instead of partial data."""
+    cached_usage = {"data": [_METER_USAGE["time-of-use"][0]], "success": True}
+    client = _TwoMeterClient(failing={"controlled-load"})
+
+    detail = _fetch_two_meter_detail(client, {"usage": cached_usage})
+
+    assert len(client.usage_calls) == 2
+    assert detail["usage"] is cached_usage
+
+
+def test_failed_meter_without_cache_merges_the_meters_that_responded() -> None:
+    """Without a cached payload the responding meters are still used."""
+    detail = _fetch_two_meter_detail(_TwoMeterClient(failing={"controlled-load"}))
+
+    assert detail["usage"]["data"] == _METER_USAGE["time-of-use"]
+    assert detail["usage_summary"]["total_usage"] == 5.5
+
+    nothing = _fetch_two_meter_detail(
+        _TwoMeterClient(failing={"controlled-load", "time-of-use"})
+    )
+    assert nothing["usage"] is None
+
+
+def test_meter_payload_without_row_list_is_skipped_when_merging() -> None:
+    """A meter answering with a non-list payload adds no rows."""
+
+    class NonListClient(_TwoMeterClient):
+        async def get_usage(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["serial_number"] == "controlled-load":
+                self.usage_calls.append(kwargs)
+                return {"data": {}, "success": False}
+            return await super().get_usage(**kwargs)
+
+    detail = _fetch_two_meter_detail(NonListClient())
+
+    assert detail["usage"]["data"] == _METER_USAGE["time-of-use"]
+    assert detail["usage"]["success"] is False

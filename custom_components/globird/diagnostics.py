@@ -306,6 +306,7 @@ def _service_diagnostics(service_ref: str, detail: dict[str, Any]) -> dict[str, 
         "service_ref": service_ref,
         **_fields(detail.get("service"), "serviceType"),
         "has_meter": bool(_mapping(detail.get("meter"))),
+        "meter_count": len(_rows(detail.get("meters"))),
         "latest_data_status": {
             **_fields(
                 status,
