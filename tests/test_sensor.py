@@ -49,6 +49,7 @@ unit_conversion = types.ModuleType("homeassistant.util.unit_conversion")
 class SensorDeviceClass:
     """Minimal sensor device classes used by the integration."""
 
+    DATE = "date"
     ENERGY = "energy"
     ENUM = "enum"
     GAS = "gas"
@@ -1304,6 +1305,8 @@ def test_async_setup_entry_adds_global_account_and_service_entities() -> None:
                 "zerohero_status",
                 "expected_month_cost",
                 "billing_period_days",
+                "billing_period_data_start",
+                "billing_period_data_end",
                 "billing_period_cost",
                 "weather_summary",
             )
@@ -2620,12 +2623,13 @@ def test_setup_adds_billing_period_register_sensors_next_to_recent_ones() -> Non
     attrs = offpeak.extra_state_attributes
     assert attrs["globird_sensor_key"] == "billing_period_register"
     assert attrs["billing_period_start"] == "2026-10-15"
+    assert attrs["data_start"] == "2026-10-15"
+    assert attrs["data_end"] == "2026-10-16"
+    assert attrs["days"] == 2
+    assert attrs["days_with_usage"] == 2
+    assert attrs["covers_billing_period"] is True
     assert attrs["register_key"] == "E1-Offpeak Usage"
     assert attrs["time_periods"] == [{"start": "12:00", "end": "15:00"}]
-    assert attrs["days"] == 2
-    assert attrs["first_day"] == "2026-10-15"
-    assert attrs["latest_day"] == "2026-10-16"
-    assert attrs["covers_billing_period"] is True
     assert "statistic_id" not in attrs
     feed_in = billing[
         "entry-1_service_1_billing_period_register_b1_solar_generation_feed_in_4pm_11pm"
@@ -2670,8 +2674,8 @@ def test_billing_period_register_sensor_flags_partial_coverage() -> None:
 
     assert entity.native_value == 0.082
     attrs = entity.extra_state_attributes
+    assert attrs["data_start"] == "2026-10-14"
     assert attrs["days"] == 3
-    assert attrs["first_day"] == "2026-10-14"
     assert attrs["covers_billing_period"] is False
 
 
@@ -2687,6 +2691,7 @@ def test_billing_period_register_sensor_without_invoice_or_register() -> None:
     assert entity.last_reset is None
     attrs = entity.extra_state_attributes
     assert attrs["billing_period_start"] is None
+    assert attrs["data_start"] is None
     assert attrs["register_key"] == "E1-Offpeak Usage"
     assert attrs["days"] == 0
     assert attrs["covers_billing_period"] is False
@@ -2702,36 +2707,236 @@ def test_billing_period_register_sensor_without_invoice_or_register() -> None:
     assert missing.available is False
     assert missing.native_value is None
     assert missing.extra_state_attributes["register_key"] is None
+    assert missing.extra_state_attributes["days_with_usage"] == 0
 
 
-def test_billing_period_register_usage_skips_unusable_rows() -> None:
-    """Rows that are not dicts, lack a date or a numeric usage are handled."""
-    start = sensor.date(2026, 10, 15)
-    usage = sensor._billing_period_register_usage(
-        {
-            "daily": [
-                "not a row",
-                {"readDate": None, "usage": 9.0},
-                {"readDate": "2026/10/14", "usage": 9.0},
-                {"readDate": "2026/10/15", "usage": "n/a"},
-                {"readDate": "2026-10-16", "usage": 1.25},
-                {"readDate": "2026/10/16", "usage": 0.5},
-            ]
-        },
-        start,
+def _days(first: str, last: str) -> list[str]:
+    """Return portal-style ``YYYY/MM/DD`` days from first to last inclusive."""
+    day = datetime.fromisoformat(first).date()
+    end = datetime.fromisoformat(last).date()
+    days = []
+    while day <= end:
+        days.append(day.strftime("%Y/%m/%d"))
+        day += timedelta(days=1)
+    return days
+
+
+class _BillingCoordinator:
+    """Coordinator stand-in with an invoice, cost totals and register usage."""
+
+    last_update_success = True
+
+    def __init__(
+        self,
+        issued: str,
+        cost_days: list[str],
+        usage_days: list[str],
+        service: dict[str, Any] = _POWER_SERVICE,
+    ) -> None:
+        register = {
+            "slug": "e1_peak_usage",
+            "suffix": "E1",
+            "chargeType": "Peak Usage",
+            "register_sensor": True,
+            "daily": [{"readDate": day, "usage": 2.0} for day in usage_days],
+        }
+        self.data: dict[str, Any] = {
+            "dashboard": {"data": {"lastestInvoice": {"issuedDate": issued}}},
+            "services": [service],
+            "service_data": {
+                "1": {
+                    "service": service,
+                    "usage_summary": {"registers": [register]},
+                    "cost_summary": {
+                        "total_amount": 99.0,
+                        "daily_totals": [
+                            {"date": day, "amount": 1.0} for day in cost_days
+                        ],
+                    },
+                }
+            },
+        }
+        self.register = register
+
+
+def _billing_sensors(coordinator: _BillingCoordinator) -> dict[str, Any]:
+    """Return the billing-period sensors of the coordinator's service."""
+    service = coordinator.data["services"][0]
+    entry = FakeEntry()
+    return {
+        "days": sensor.GloBirdBillingPeriodDaysSensor(coordinator, entry, service),
+        "start": sensor.GloBirdBillingPeriodDataStartSensor(
+            coordinator, entry, service
+        ),
+        "end": sensor.GloBirdBillingPeriodDataEndSensor(coordinator, entry, service),
+        "cost": sensor.GloBirdBillingPeriodCostSensor(coordinator, entry, service),
+        "expected": sensor.GloBirdExpectedMonthlyCostSensor(
+            coordinator, entry, service
+        ),
+        "register": sensor.GloBirdBillingPeriodRegisterSensor(
+            coordinator, entry, service, coordinator.register
+        ),
+    }
+
+
+def test_billing_period_sensors_share_one_processed_window(monkeypatch: Any) -> None:
+    """Cost, days, dates, projection and registers all use the same days.
+
+    The invoice is issued at local midnight on 1 December (14:00 UTC the day
+    before). Usage has arrived for 7 December but cost only for 6 December,
+    so 7 December is not counted yet. Days before the period are ignored.
+    """
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        sensor.dt_util, "now", lambda: datetime(2026, 12, 8, 9, 0, tzinfo=local_tz)
     )
+    coordinator = _BillingCoordinator(
+        "2026-11-30T14:00:00Z",
+        _days("2026-11-25", "2026-12-06"),
+        _days("2026-11-25", "2026-12-07"),
+    )
+    sensors = _billing_sensors(coordinator)
 
-    assert usage == {
-        "total": 1.75,
-        "days": 2,
-        "first_day": "2026-10-15",
-        "latest_day": "2026-10-16",
+    window = {
+        "billing_period_start": "2026-12-01",
+        "data_start": "2026-12-01",
+        "data_end": "2026-12-06",
+        "days": 6,
         "covers_billing_period": True,
     }
-    assert sensor._billing_period_register_usage({"daily": None}, start) == {
-        "total": 0.0,
-        "days": 0,
-        "first_day": None,
-        "latest_day": None,
-        "covers_billing_period": False,
-    }
+    days_attrs = sensors["days"].extra_state_attributes
+    assert sensors["days"].native_value == 6
+    assert {key: days_attrs[key] for key in window} == window
+    # Calendar days since the period start, excluding today (8 December).
+    assert days_attrs["elapsed_days"] == 7
+    assert sensors["start"].native_value.isoformat() == "2026-12-01"
+    assert sensors["start"]._attr_device_class == "date"
+    assert sensors["start"]._attr_name == "Billing Period Data Start"
+    assert sensors["end"].native_value.isoformat() == "2026-12-06"
+    assert sensors["end"]._attr_icon == "mdi:calendar-end"
+    assert sensors["end"].extra_state_attributes["data_start"] == "2026-12-01"
+    assert sensors["cost"].native_value == 6.0
+    assert sensors["cost"].extra_state_attributes["data_end"] == "2026-12-06"
+    assert sensors["register"].native_value == 12.0
+    assert sensors["expected"].native_value == 30.0
+    expected_attrs = sensors["expected"].extra_state_attributes
+    assert expected_attrs["completed_days"] == 6
+    assert expected_attrs["first_day"] == "2026-12-01"
+    assert expected_attrs["latest_day"] == "2026-12-06"
+    assert expected_attrs["covers_billing_period"] is True
+
+
+def test_billing_period_projection_ignores_days_outside_the_data_window() -> None:
+    """Missing early days shorten the window instead of diluting the average."""
+    coordinator = _BillingCoordinator(
+        "2026-11-01",
+        _days("2026-11-08", "2026-12-06"),
+        _days("2026-11-08", "2026-12-06"),
+    )
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 29
+    assert sensors["start"].native_value.isoformat() == "2026-11-08"
+    assert sensors["cost"].native_value == 29.0
+    # 29.0 / 29 days * 30; counting from 1 November would give 24.17.
+    assert sensors["expected"].native_value == 30.0
+    assert sensors["expected"].extra_state_attributes["covers_billing_period"] is False
+    assert sensors["register"].extra_state_attributes["covers_billing_period"] is False
+
+
+def test_billing_period_gas_window_uses_cost_only() -> None:
+    """Gas services have no daily usage registers, so cost alone sets the window."""
+    gas = {"accountServiceId": 1, "serviceType": "Gas", "siteIdentifier": "M1"}
+    coordinator = _BillingCoordinator(
+        "2026-12-01", _days("2026-11-28", "2026-12-04"), [], service=gas
+    )
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 4
+    assert sensors["end"].native_value.isoformat() == "2026-12-04"
+    assert sensors["cost"].native_value == 4.0
+
+
+def test_billing_period_window_before_any_data_in_the_period() -> None:
+    """An invoice issued today has no processed days yet."""
+    coordinator = _BillingCoordinator(
+        "2026-12-08",
+        _days("2026-11-28", "2026-12-06"),
+        _days("2026-11-28", "2026-12-07"),
+    )
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 0
+    assert sensors["start"].native_value is None
+    assert sensors["end"].native_value is None
+    assert sensors["cost"].native_value == 0.0
+    assert sensors["register"].native_value == 0.0
+    assert sensors["expected"].native_value is None
+    assert sensors["days"].extra_state_attributes["covers_billing_period"] is True
+
+    empty = _BillingCoordinator("2026-12-01", [], [])
+    sensors = _billing_sensors(empty)
+    assert sensors["days"].native_value == 0
+    assert sensors["cost"].native_value == 0.0
+    assert sensors["end"].extra_state_attributes["data_end"] is None
+
+
+def test_billing_period_start_parses_portal_date_formats(monkeypatch: Any) -> None:
+    """Issue dates convert to the local day; other formats keep their date."""
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        sensor.dt_util, "now", lambda: datetime(2026, 4, 2, tzinfo=local_tz)
+    )
+
+    def start(issued: str) -> Any:
+        data = {"dashboard": {"data": {"lastestInvoice": {"issuedDate": issued}}}}
+        return sensor._billing_period_start(data)
+
+    assert start("2026-03-31T14:00:00Z").isoformat() == "2026-04-01"
+    assert start("2026-04-01T00:00:00+10:00").isoformat() == "2026-04-01"
+    assert start("2026-04-01T00:00:00").isoformat() == "2026-04-01"
+    assert start("2026-04-01").isoformat() == "2026-04-01"
+    assert start("2026/04/01").isoformat() == "2026-04-01"
+    assert start("bad") is None
+
+
+def test_sum_in_window_skips_unusable_rows() -> None:
+    """Rows that are not dicts, lack a date or a numeric value are handled."""
+    window = {"data_start": "2026-10-15", "data_end": "2026-10-16"}
+    rows = [
+        "not a row",
+        {"readDate": None, "usage": 9.0},
+        {"readDate": "2026/10/14", "usage": 9.0},
+        {"readDate": "2026/10/15", "usage": "n/a"},
+        {"readDate": "2026-10-16", "usage": 1.25},
+        {"readDate": "2026/10/16", "usage": 0.5},
+        {"readDate": "2026/10/17", "usage": 9.0},
+    ]
+
+    assert sensor._sum_in_window(
+        rows, window, date_key="readDate", value_key="usage"
+    ) == (1.75, 2)
+    assert sensor._sum_in_window(
+        rows, {"data_start": None}, date_key="readDate", value_key="usage"
+    ) == (0.0, 0)
+    assert sensor._row_days(None, "readDate") == set()
+    assert sensor._row_days(
+        ["not a row", {"readDate": "bad"}, {"readDate": "2026/10/15"}], "readDate"
+    ) == {sensor.date(2026, 10, 15)}
+
+
+def test_billing_period_window_skips_malformed_registers() -> None:
+    """Malformed registers are ignored; no invoice leaves Days unknown."""
+    coordinator = _BillingCoordinator(
+        "2026-12-01",
+        _days("2026-12-01", "2026-12-03"),
+        _days("2026-12-01", "2026-12-03"),
+    )
+    summary = coordinator.data["service_data"]["1"]["usage_summary"]
+    summary["registers"].insert(0, "not a register")
+    sensors = _billing_sensors(coordinator)
+    assert sensors["days"].native_value == 3
+
+    coordinator.data["dashboard"] = {"data": {"lastestInvoice": {}}}
+    assert sensors["days"].native_value is None
+    assert sensors["days"].extra_state_attributes["elapsed_days"] is None

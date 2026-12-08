@@ -210,6 +210,7 @@ class BillingPeriodProjection(ApiModel):
     projected_cost: float | None = None
     completed_days: int = Field(default=0, ge=0)
     period_days: int = Field(default=30, ge=0)
+    first_day: str | None = None
     latest_day: str | None = None
 
     @field_validator("cost_to_date", "projected_cost", mode="before")

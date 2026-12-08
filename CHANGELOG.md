@@ -8,7 +8,8 @@ This project uses Home Assistant's calendar versioning scheme (`YYYY.M.P`, for e
 
 ### Added
 
-- **Billing Period `<register>`** sensors, such as *Billing Period E1 Peak Usage*, next to each *Recent `<register>`* sensor. Each one shows that register's usage since the current billing period started (the latest invoice's issue date, as for *Billing Period Cost*), with `last_reset` at the start of the period. The `covers_billing_period` attribute is `false` when the portal's 31-day usage window starts after the billing period start, so the total leaves out the earliest days.
+- **Billing Period `<register>`** sensors, such as *Billing Period E1 Peak Usage*, next to each *Recent `<register>`* sensor. Each one shows that register's usage over the processed billing-period days, with `last_reset` at the start of the period.
+- **Billing Period Data Start** and **Billing Period Data End** date sensors show the first and last day of billing-period data that the billing-period sensors count. See [How the billing period is calculated](README.md#how-the-billing-period-is-calculated).
 
 ### Changed
 
@@ -16,6 +17,9 @@ This project uses Home Assistant's calendar versioning scheme (`YYYY.M.P`, for e
 
 ### Fixed
 
+- *Billing Period Cost*, *Billing Period Days*, *Expected Monthly Cost* and the billing-period register sensors now count the same days, ending on the latest day with complete cost and usage data. *Billing Period Days* used to count calendar days up to yesterday, so it could be a day or two ahead of the cost it was shown next to; the calendar count is now its `elapsed_days` attribute.
+- *Expected Monthly Cost* no longer underestimates when the portal's 31-day data window starts after the billing period start. It used to divide the cost of the days it had by every day since the period start; it now divides by the days it has. The `covers_billing_period` attribute shows when the early days are missing.
+- An invoice issue time with a UTC offset, such as `2026-03-31T13:00:00Z`, is converted to the local date before it starts the billing period, so the period no longer starts a day early.
 - Codecov uploads on same-repository Dependabot pull requests now authenticate with OIDC ([#47](https://github.com/tinkerologie/ha-globird/issues/47)).
 - Electricity usage is read from every usable meter of a service, not only the first one the portal lists. On sites with a separate controlled-load meter listed first, usage came only from that meter, so general import, solar export and the time-of-use register sensors stayed empty. Meters the portal marks inactive are still skipped, gas still reads one meter, and if one meter's request fails the previous combined usage is kept until the next refresh. Daily intervals from different meters are no longer merged when two meters report the same register with identical readings. *Meter Info* lists every meter in a new `meters` attribute, and diagnostics report `meter_count`.
 

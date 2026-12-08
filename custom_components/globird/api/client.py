@@ -1125,8 +1125,17 @@ def build_billing_period_projection(
     billing_period_start: date | None,
     *,
     period_days: int = 30,
+    first_day: date | None = None,
+    last_day: date | None = None,
 ) -> dict[str, Any]:
-    """Project billing-period cost from completed daily net totals."""
+    """Project billing-period cost from completed daily net totals.
+
+    Only days from ``first_day`` (default: the period start) to ``last_day``
+    (default: the latest row) are counted, and ``completed_days`` spans
+    those days inclusively. When the portal's data window starts after the
+    period start, passing the first day with data keeps the daily average
+    from being diluted by days whose cost is not in the window.
+    """
     if billing_period_start is None or not isinstance(daily_totals, list):
         return BillingPeriodProjection.model_validate(
             {
@@ -1137,16 +1146,20 @@ def build_billing_period_projection(
                 "projected_cost": None,
                 "completed_days": 0,
                 "period_days": period_days,
+                "first_day": None,
                 "latest_day": None,
             }
         ).model_dump(mode="json")
 
+    window_start = max(billing_period_start, first_day or billing_period_start)
     totals: dict[date, float] = {}
     for row in daily_totals:
         if not isinstance(row, dict):
             continue
         row_date = _parse_date(row.get("date"))
-        if row_date is None or row_date < billing_period_start:
+        if row_date is None or row_date < window_start:
+            continue
+        if last_day is not None and row_date > last_day:
             continue
         totals[row_date] = totals.get(row_date, 0.0) + (
             _as_float(row.get("amount")) or 0.0
@@ -1160,12 +1173,14 @@ def build_billing_period_projection(
                 "projected_cost": None,
                 "completed_days": 0,
                 "period_days": period_days,
+                "first_day": None,
                 "latest_day": None,
             }
         ).model_dump(mode="json")
 
     latest_day = max(totals)
-    completed_days = max(1, (latest_day - billing_period_start).days + 1)
+    counted_from = min(window_start, latest_day)
+    completed_days = (latest_day - counted_from).days + 1
     cost_to_date = sum(totals.values())
     projected_cost = cost_to_date / completed_days * period_days
 
@@ -1176,6 +1191,7 @@ def build_billing_period_projection(
             "projected_cost": _round(projected_cost, 2),
             "completed_days": completed_days,
             "period_days": period_days,
+            "first_day": counted_from.isoformat(),
             "latest_day": latest_day.isoformat(),
         }
     ).model_dump(mode="json")

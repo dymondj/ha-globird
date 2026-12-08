@@ -105,6 +105,16 @@ Go to **Settings > Dashboards > Energy** to configure usage and cost tracking:
 - **Compensation (`Use an entity tracking total compensation`)**:
   - Select `sensor.glo_bird_energy_recent_solar_export_credit_total` (*Recent Solar Export Credit Total*) or `sensor.glo_bird_energy_latest_daily_solar_export_credit` (*Latest Daily Solar Export Credit*).
 
+### How the billing period is calculated
+
+The portal does not report billing period dates, so the current billing period starts on the latest invoice's issue date. An issue time with a UTC offset is converted to your Home Assistant time zone first. *Billing Period Cost*, *Billing Period Days*, *Expected Monthly Cost* and the *Billing Period `<register>`* sensors of a service all count the same days:
+
+- **Data Start** is the billing period start, or the first day the portal still returns if its window of about 31 days starts later. Then the `covers_billing_period` attribute is `false`, and the totals leave out the earliest days of the period.
+- **Data End** is the latest day with complete cost data and, for electricity, usage data. A day that has usage but no cost yet is counted once its cost arrives.
+- **Expected Monthly Cost** = cost from Data Start to Data End ÷ the number of those days × 30.
+
+Every sensor lists the window in its `billing_period_start`, `data_start`, `data_end`, `days` and `covers_billing_period` attributes.
+
 ### How usage registers are counted
 
 The portal returns one row per meter register and day (`E1` import, `B1` export, and so on). Only rows whose `chargeCategoryCode` is an energy category count towards the usage, export and controlled-load totals: `USAGE`, `CONTROL`, `CLIMATE` and `SOLAR` (the same list GloBird's own portal totals), plus rows without a category. Other rows, such as ZEROHERO's `ZeroHero` (`LOW_USAGE_REWARD_PER_DAY`, 18:00–21:00) and `Super Export top up` (`ADDON_FEED_IN`, 18:00–21:00), only re-report part of a time-of-use window for a reward, so they are listed in the `registers` attribute with `usage_class: tracking` but not added to any total. Rows with category `CONTROL` are controlled load; every other import row is general import.
@@ -138,10 +148,10 @@ The daily `globird:` statistics are imported again on every refresh for the last
 - **Recent Solar Export Total** & **Latest Day Solar Export** (`kWh`, `energy`, `total`) — Solar feed-in export (`B1`), without add-on tracking rows such as *Super Export top up*.
 - **Recent Controlled Load Total** & **Latest Day Controlled Load** (`kWh`, `energy`, `total`) — Created only for services whose portal data has a controlled-load (`CONTROL`) register.
 - **Recent `<register>`** (`kWh`, `energy`, `total`), for example *Recent E1 Peak Usage* or *Recent B1 Solar/Generation Feed in (4pm-11pm)* — One sensor per register when a service has more than one register of the same kind (time-of-use import windows, feed-in windows, several controlled loads). Flat-rate accounts get none. Attributes include the register's `time_periods` (for example `12:00`–`15:00` for a free or off-peak window), `latest_day`, `latest_day_usage` and the last seven days. The sensor is created when the portal first returns the register and is unavailable while the portal stops returning it; delete it yourself if your plan no longer has that register.
-- **Billing Period `<register>`** (`kWh`, `energy`, `total`), for example *Billing Period E1 Peak Usage* — Created next to each *Recent `<register>`* sensor. It shows the register's usage since the current billing period started, which is the latest invoice's issue date, the same start date that *Billing Period Cost* uses. `last_reset` is midnight on that date. Attributes include `billing_period_start`, the register's `time_periods`, the number of `days` counted, `first_day`, `latest_day` and `covers_billing_period`. The portal returns about the last 31 days of usage, so if a billing period runs longer, `covers_billing_period` is `false` and the total leaves out the earliest days. Without an invoice date the value is unknown.
+- **Billing Period `<register>`** (`kWh`, `energy`, `total`), for example *Billing Period E1 Peak Usage* — Created next to each *Recent `<register>`* sensor. It shows the register's usage over the processed billing-period days (see [How the billing period is calculated](#how-the-billing-period-is-calculated)). `last_reset` is midnight on the billing period start. Attributes include the register's `time_periods`, the billing-period window and `days_with_usage`. Without an invoice date the value is unknown.
 - **Recent Cost Total**, **Latest Daily Cost**, & **Billing Period Cost** (`AUD`, `monetary`, `total`) — Net service cost totals.
 - **Recent Solar Export Credit Total** & **Latest Daily Solar Export Credit** (`AUD`, `monetary`, `total`) — Solar feed-in credit totals.
-- **Expected Monthly Cost** (`AUD`, `monetary`) & **Billing Period Days** — Billing cycle cost projection.
+- **Expected Monthly Cost** (`AUD`, `monetary`), **Billing Period Days**, **Billing Period Data Start** & **Billing Period Data End** (`date`) — Billing cycle cost projection and the processed billing-period days it is based on. *Billing Period Days* counts *Data Start* to *Data End* inclusive; its `elapsed_days` attribute keeps the calendar days since the period start, excluding today.
 - **ZeroHero Status** (`enum`: `achieved`, `missed`, `pending`, `awaiting_result`, `unknown`) — Daily ZeroHero credit status.
 - **Latest Gas Reading** (`m³`, `gas`, no state class; `unknown` until the first read) & **Latest Gas Reading Date** (`diagnostic`). Gas usage for the Energy dashboard comes from the `globird:` external statistic (see *Gas Consumption & Costs* and [Legacy gas statistics warning](#legacy-gas-statistics-warning)).
 - **Weather Summary** (`°C`, `temperature`, `measurement`) — Daily min/max temperatures for the service postcode.

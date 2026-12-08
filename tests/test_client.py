@@ -1110,8 +1110,30 @@ def test_billing_period_projection_uses_billing_days_not_calendar_month() -> Non
         "projected_cost": 300.0,
         "completed_days": 3,
         "period_days": 30,
+        "first_day": "2026-06-03",
         "latest_day": "2026-06-05",
     }
+
+
+def test_billing_period_projection_counts_only_the_given_window() -> None:
+    """Days before ``first_day`` or after ``last_day`` are left out."""
+    projection = build_billing_period_projection(
+        [
+            {"date": "2026/06/05", "amount": 50.0},
+            {"date": "2026/06/10", "amount": 10.0},
+            {"date": "2026/06/11", "amount": 20.0},
+            {"date": "2026/06/12", "amount": 99.0},
+        ],
+        date(2026, 6, 1),
+        first_day=date(2026, 6, 10),
+        last_day=date(2026, 6, 11),
+    )
+
+    assert projection["cost_to_date"] == 30.0
+    assert projection["completed_days"] == 2
+    assert projection["projected_cost"] == 450.0
+    assert projection["first_day"] == "2026-06-10"
+    assert projection["latest_day"] == "2026-06-11"
 
 
 def test_cost_summary_projects_current_month_cost() -> None:

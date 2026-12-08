@@ -95,6 +95,12 @@
       "billing_period_cost": {
         "default": "mdi:cash-clock"
       },
+      "billing_period_data_start": {
+        "default": "mdi:calendar-start"
+      },
+      "billing_period_data_end": {
+        "default": "mdi:calendar-end"
+      },
       "weather_summary": {
         "default": "mdi:weather-partly-cloudy"
       }

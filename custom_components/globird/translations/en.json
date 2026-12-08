@@ -166,6 +166,12 @@
       "billing_period_cost": {
         "name": "Billing Period Cost"
       },
+      "billing_period_data_start": {
+        "name": "Billing Period Data Start"
+      },
+      "billing_period_data_end": {
+        "name": "Billing Period Data End"
+      },
       "weather_summary": {
         "name": "Weather Summary"
       }
