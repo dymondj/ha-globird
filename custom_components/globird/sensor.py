@@ -638,6 +638,68 @@ def _register_unique_id(config_entry: ConfigEntry, sid: str, slug: str) -> str:
     return f"{config_entry.entry_id}_service_{sid}_register_{slug}"
 
 
+def _billing_period_register_unique_id(
+    config_entry: ConfigEntry, sid: str, slug: str
+) -> str:
+    """Return the unique ID of a per-register billing-period usage sensor."""
+    return f"{config_entry.entry_id}_service_{sid}_billing_period_register_{slug}"
+
+
+def _register_label(register: dict[str, Any], fallback: str) -> str:
+    """Return a register's display label, such as ``E1 Peak Usage``."""
+    label = " ".join(
+        str(part).strip()
+        for part in (register.get("suffix"), register.get("chargeType"))
+        if part and str(part).strip()
+    )
+    return label or fallback
+
+
+def _billing_period_register_usage(
+    register: dict[str, Any], start: date
+) -> dict[str, Any]:
+    """Return a register's usage since the billing period start.
+
+    ``covers_billing_period`` is false when the register's daily rows begin
+    after the billing period start, because the portal's usage window no
+    longer reaches back that far; the total then misses the earliest days.
+    """
+    daily = register.get("daily")
+    rows = [
+        row
+        for row in (daily if isinstance(daily, list) else [])
+        if isinstance(row, dict)
+    ]
+    days: dict[date, float] = {}
+    earliest: date | None = None
+    for row in rows:
+        day = _parse_portal_day(row.get("readDate"))
+        if day is None:
+            continue
+        earliest = day if earliest is None or day < earliest else earliest
+        if day < start:
+            continue
+        usage = row.get("usage")
+        amount = float(usage) if isinstance(usage, (int, float)) else 0.0
+        days[day] = days.get(day, 0.0) + amount
+    return {
+        "total": round(sum(days.values()), 3),
+        "days": len(days),
+        "first_day": min(days).isoformat() if days else None,
+        "latest_day": max(days).isoformat() if days else None,
+        "covers_billing_period": earliest is not None and earliest <= start,
+    }
+
+
+def _find_register(detail: dict[str, Any], slug: str) -> dict[str, Any] | None:
+    """Return the register with ``slug`` from a service's usage summary."""
+    summary = detail.get("usage_summary") or {}
+    for register in summary.get("registers") or []:
+        if isinstance(register, dict) and register.get("slug") == slug:
+            return register
+    return None
+
+
 def _dynamic_usage_entities(
     coordinator: GloBirdCoordinator,
     config_entry: ConfigEntry,
@@ -646,8 +708,8 @@ def _dynamic_usage_entities(
     """Return usage sensors for registers the portal returns that are new.
 
     Controlled-load sensors exist only for services with controlled-load
-    registers, and register sensors only for registers flagged
-    ``register_sensor``. ``known_unique_ids`` is updated so a later refresh
+    registers, and register sensors (recent and billing-period totals) only
+    for registers flagged ``register_sensor``. ``known_unique_ids`` is updated so a later refresh
     never adds the same entity twice.
     """
     data = coordinator.data or {}
@@ -681,11 +743,19 @@ def _dynamic_usage_entities(
                     ),
                 ]
             )
-        candidates.extend(
-            GloBirdUsageRegisterSensor(coordinator, config_entry, service, register)
-            for register in registers
-            if register.get("register_sensor")
-        )
+        for register in registers:
+            if not register.get("register_sensor"):
+                continue
+            candidates.extend(
+                [
+                    GloBirdUsageRegisterSensor(
+                        coordinator, config_entry, service, register
+                    ),
+                    GloBirdBillingPeriodRegisterSensor(
+                        coordinator, config_entry, service, register
+                    ),
+                ]
+            )
         for entity in candidates:
             unique_id = str(entity.unique_id)
             if unique_id in known_unique_ids:
@@ -1908,22 +1978,13 @@ class GloBirdUsageRegisterSensor(GloBirdDailyStatisticsSensor):
         self._attr_unique_id = _register_unique_id(
             config_entry, self._service_id, self._slug
         )
-        label = " ".join(
-            str(part).strip()
-            for part in (register.get("suffix"), register.get("chargeType"))
-            if part and str(part).strip()
-        )
-        self._attr_name = f"Recent {label or self._slug}"
+        self._attr_name = f"Recent {_register_label(register, self._slug)}"
         if register.get("direction") == "export":
             self._attr_icon = "mdi:solar-power"
 
     def _register(self) -> dict[str, Any] | None:
         """Return this sensor's register from the latest usage summary."""
-        summary = self._service_detail().get("usage_summary") or {}
-        for register in summary.get("registers") or []:
-            if isinstance(register, dict) and register.get("slug") == self._slug:
-                return register
-        return None
+        return _find_register(self._service_detail(), self._slug)
 
     @property
     def available(self) -> bool:
@@ -1968,6 +2029,96 @@ class GloBirdUsageRegisterSensor(GloBirdDailyStatisticsSensor):
                 "latest_day_usage": register.get("latest_day_usage"),
                 "daily": daily_rows[-ATTR_RECENT_ROW_LIMIT:],
                 "daily_count": len(daily_rows),
+            }
+        )
+        return attrs
+
+
+class GloBirdBillingPeriodRegisterSensor(GloBirdServiceBaseSensor):
+    """Usage of one portal register since the current billing period started.
+
+    Created next to each ``Recent <register>`` sensor. The billing period
+    starts on the latest invoice's issue date, as for *Billing Period Cost*.
+    The value is unknown without an invoice date, and the entity is
+    unavailable while the portal does not return its register.
+    """
+
+    sensor_key = "billing_period_register"
+    sensor_name = "Billing Period Register"
+    sensor_icon = "mdi:chart-timeline-variant"
+    sensor_unit = UnitOfEnergy.KILO_WATT_HOUR
+    sensor_device_class = SensorDeviceClass.ENERGY
+    sensor_state_class = SensorStateClass.TOTAL
+
+    def __init__(
+        self,
+        coordinator: GloBirdCoordinator,
+        config_entry: ConfigEntry,
+        service: dict[str, Any],
+        register: dict[str, Any],
+    ) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, config_entry, service)
+        self._slug = str(register.get("slug") or "unknown")
+        self._attr_unique_id = _billing_period_register_unique_id(
+            config_entry, self._service_id, self._slug
+        )
+        self._attr_name = f"Billing Period {_register_label(register, self._slug)}"
+        if register.get("direction") == "export":
+            self._attr_icon = "mdi:solar-power"
+
+    def _register(self) -> dict[str, Any] | None:
+        """Return this sensor's register from the latest usage summary."""
+        return _find_register(self._service_detail(), self._slug)
+
+    @property
+    def available(self) -> bool:
+        """Return whether the portal still returns this register."""
+        return bool(super().available) and self._register() is not None
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Return midnight on the billing period start date."""
+        start = _billing_period_start(self.coordinator.data or {})
+        if start is None:
+            return None
+        tzinfo = dt_util.now().tzinfo or UTC
+        return datetime.combine(start, dt_time.min, tzinfo=tzinfo)
+
+    @property
+    def native_value(self) -> Any:
+        """Return the register's usage since the billing period start."""
+        register = self._register()
+        start = _billing_period_start(self.coordinator.data or {})
+        if register is None or start is None:
+            return None
+        return _billing_period_register_usage(register, start)["total"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return register metadata and the billing-period coverage."""
+        attrs = self._service_attrs()
+        register = self._register() or {}
+        start = _billing_period_start(self.coordinator.data or {})
+        usage = (
+            _billing_period_register_usage(register, start)
+            if register and start is not None
+            else {}
+        )
+        attrs.update(
+            {
+                "billing_period_start": start.isoformat() if start else None,
+                "register_key": register.get("key"),
+                "suffix": register.get("suffix"),
+                "chargeType": register.get("chargeType"),
+                "chargeCategoryCode": register.get("chargeCategoryCode"),
+                "direction": register.get("direction"),
+                "usage_class": register.get("usage_class"),
+                "time_periods": register.get("time_periods") or [],
+                "days": usage.get("days", 0),
+                "first_day": usage.get("first_day"),
+                "latest_day": usage.get("latest_day"),
+                "covers_billing_period": usage.get("covers_billing_period", False),
             }
         )
         return attrs

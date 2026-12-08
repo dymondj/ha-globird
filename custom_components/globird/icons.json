@@ -61,6 +61,9 @@
       "usage_register": {
         "default": "mdi:chart-timeline-variant"
       },
+      "billing_period_register": {
+        "default": "mdi:chart-timeline-variant"
+      },
       "cost_total": {
         "default": "mdi:cash-multiple"
       },

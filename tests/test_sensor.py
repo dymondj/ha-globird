@@ -2579,3 +2579,159 @@ def test_meter_info_lists_every_meter_and_handles_older_cached_data() -> None:
     cached = meter_info({"service": service, "meter": first})
     assert cached.extra_state_attributes["meters"] == [first]
     assert meter_info({"service": service}).extra_state_attributes["meters"] == []
+
+
+def _billing_period_register_entities(entities: list[Any]) -> dict[str, Any]:
+    """Return billing-period register entities keyed by unique ID."""
+    return {
+        entity.unique_id: entity
+        for entity in entities
+        if isinstance(entity, sensor.GloBirdBillingPeriodRegisterSensor)
+    }
+
+
+def _set_invoice_issued(coordinator: Any, issued: str | None) -> None:
+    """Set the latest invoice issue date that starts the billing period."""
+    invoice = {"issuedDate": issued} if issued else {}
+    coordinator.data["dashboard"] = {"data": {"lastestInvoice": invoice}}
+
+
+def test_setup_adds_billing_period_register_sensors_next_to_recent_ones() -> None:
+    """Every Recent <register> sensor gets a Billing Period <register> sibling."""
+    coordinator = _UsageCoordinator(_zerohero_usage_summary())
+    _set_invoice_issued(coordinator, "2026-10-15T00:00:00")
+    added, _entry = _setup_usage_entities(coordinator)
+    recent = _register_entities(added)
+    billing = _billing_period_register_entities(added)
+
+    assert sorted(billing) == [
+        uid.replace("_register_", "_billing_period_register_") for uid in sorted(recent)
+    ]
+    offpeak = billing["entry-1_service_1_billing_period_register_e1_offpeak_usage"]
+    assert offpeak._attr_name == "Billing Period E1 Offpeak Usage"
+    assert offpeak._attr_device_class == "energy"
+    assert offpeak._attr_state_class == "total"
+    assert offpeak._attr_native_unit_of_measurement == "kWh"
+    assert offpeak.available is True
+    # Fixture days are 10/14 (0.078), 10/15 (0.002) and 10/16 (0.002).
+    assert offpeak.native_value == 0.004
+    assert offpeak.last_reset is not None
+    assert offpeak.last_reset.date().isoformat() == "2026-10-15"
+    attrs = offpeak.extra_state_attributes
+    assert attrs["globird_sensor_key"] == "billing_period_register"
+    assert attrs["billing_period_start"] == "2026-10-15"
+    assert attrs["register_key"] == "E1-Offpeak Usage"
+    assert attrs["time_periods"] == [{"start": "12:00", "end": "15:00"}]
+    assert attrs["days"] == 2
+    assert attrs["first_day"] == "2026-10-15"
+    assert attrs["latest_day"] == "2026-10-16"
+    assert attrs["covers_billing_period"] is True
+    assert "statistic_id" not in attrs
+    feed_in = billing[
+        "entry-1_service_1_billing_period_register_b1_solar_generation_feed_in_4pm_11pm"
+    ]
+    assert feed_in._attr_icon == "mdi:solar-power"
+    assert feed_in._attr_name == (
+        "Billing Period B1 Solar/Generation Feed in (4pm-11pm)"
+    )
+
+
+def test_setup_adds_no_billing_period_register_sensors_for_flat_rate() -> None:
+    """Flat-rate registers are covered by the totals and get no register sensors."""
+    summary = client_module.build_usage_summary(
+        {
+            "data": [
+                {
+                    "readDate": "2026/10/01",
+                    "usage": 1.0,
+                    "suffix": "E1",
+                    "chargeType": "Usage",
+                    "chargeCategoryCode": "USAGE",
+                }
+            ]
+        }
+    )
+
+    added, _entry = _setup_usage_entities(_UsageCoordinator(summary))
+
+    assert _billing_period_register_entities(added) == {}
+
+
+def test_billing_period_register_sensor_flags_partial_coverage() -> None:
+    """A usage window that starts after the period start is reported as partial."""
+    coordinator = _UsageCoordinator(_zerohero_usage_summary())
+    _set_invoice_issued(coordinator, "2026-10-01")
+    entity = sensor.GloBirdBillingPeriodRegisterSensor(
+        coordinator,
+        FakeEntry(),
+        _POWER_SERVICE,
+        {"slug": "e1_offpeak_usage", "suffix": "E1", "chargeType": "Offpeak Usage"},
+    )
+
+    assert entity.native_value == 0.082
+    attrs = entity.extra_state_attributes
+    assert attrs["days"] == 3
+    assert attrs["first_day"] == "2026-10-14"
+    assert attrs["covers_billing_period"] is False
+
+
+def test_billing_period_register_sensor_without_invoice_or_register() -> None:
+    """No invoice date leaves the value unknown; a missing register is unavailable."""
+    coordinator = _UsageCoordinator(_zerohero_usage_summary())
+    entity = sensor.GloBirdBillingPeriodRegisterSensor(
+        coordinator, FakeEntry(), _POWER_SERVICE, {"slug": "e1_offpeak_usage"}
+    )
+
+    assert entity.available is True
+    assert entity.native_value is None
+    assert entity.last_reset is None
+    attrs = entity.extra_state_attributes
+    assert attrs["billing_period_start"] is None
+    assert attrs["register_key"] == "E1-Offpeak Usage"
+    assert attrs["days"] == 0
+    assert attrs["covers_billing_period"] is False
+
+    missing = sensor.GloBirdBillingPeriodRegisterSensor(
+        coordinator, FakeEntry(), _POWER_SERVICE, {}
+    )
+    _set_invoice_issued(coordinator, "2026-10-15")
+    assert missing._attr_name == "Billing Period unknown"
+    assert missing._attr_unique_id == (
+        "entry-1_service_1_billing_period_register_unknown"
+    )
+    assert missing.available is False
+    assert missing.native_value is None
+    assert missing.extra_state_attributes["register_key"] is None
+
+
+def test_billing_period_register_usage_skips_unusable_rows() -> None:
+    """Rows that are not dicts, lack a date or a numeric usage are handled."""
+    start = sensor.date(2026, 10, 15)
+    usage = sensor._billing_period_register_usage(
+        {
+            "daily": [
+                "not a row",
+                {"readDate": None, "usage": 9.0},
+                {"readDate": "2026/10/14", "usage": 9.0},
+                {"readDate": "2026/10/15", "usage": "n/a"},
+                {"readDate": "2026-10-16", "usage": 1.25},
+                {"readDate": "2026/10/16", "usage": 0.5},
+            ]
+        },
+        start,
+    )
+
+    assert usage == {
+        "total": 1.75,
+        "days": 2,
+        "first_day": "2026-10-15",
+        "latest_day": "2026-10-16",
+        "covers_billing_period": True,
+    }
+    assert sensor._billing_period_register_usage({"daily": None}, start) == {
+        "total": 0.0,
+        "days": 0,
+        "first_day": None,
+        "latest_day": None,
+        "covers_billing_period": False,
+    }

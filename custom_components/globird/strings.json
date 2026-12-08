@@ -132,6 +132,9 @@
       "usage_register": {
         "name": "Usage Register"
       },
+      "billing_period_register": {
+        "name": "Billing Period Register"
+      },
       "cost_total": {
         "name": "Recent Cost Total"
       },

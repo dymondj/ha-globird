@@ -6,6 +6,10 @@ This project uses Home Assistant's calendar versioning scheme (`YYYY.M.P`, for e
 
 ## [Unreleased]
 
+### Added
+
+- **Billing Period `<register>`** sensors, such as *Billing Period E1 Peak Usage*, next to each *Recent `<register>`* sensor. Each one shows that register's usage since the current billing period started (the latest invoice's issue date, as for *Billing Period Cost*), with `last_reset` at the start of the period. The `covers_billing_period` attribute is `false` when the portal's 31-day usage window starts after the billing period start, so the total leaves out the earliest days.
+
 ### Changed
 
 - The HA Next release and development checks use the official pytest plugin matching the Core version under test ([#41](https://github.com/tinkerologie/ha-globird/issues/41)).
