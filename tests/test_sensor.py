@@ -2982,18 +2982,75 @@ def test_billing_period_uses_the_portal_period_over_the_invoice_date(
     assert days_attrs["elapsed_days"] == 8
     assert sensors["start"].native_value.isoformat() == "2026-12-01"
     assert sensors["end"].native_value.isoformat() == "2026-12-08"
-    assert sensors["cost"].native_value == 8.0
+    # The portal settles allowances over the period, so its total is used.
+    assert sensors["cost"].native_value == 16.08
     assert sensors["cost"].last_reset.date().isoformat() == "2026-12-01"
     cost_attrs = sensors["cost"].extra_state_attributes
+    assert cost_attrs["cost_source"] == "portal"
+    assert cost_attrs["daily_cost_total"] == 8.0
     assert cost_attrs["portal_total_cost"] == 16.08
     assert cost_attrs["portal_total_usage"] == 302.93
     assert cost_attrs["portal_total_feed_in_cost"] == -0.68
     assert cost_attrs["portal_total_feed_in_quantity"] == 58.21
     assert sensors["register"].native_value == 16.0
     assert sensors["register"].last_reset.date().isoformat() == "2026-12-01"
+    # 16.08 / 8 days * 30.
+    assert sensors["expected"].native_value == 60.3
     expected = sensors["expected"].extra_state_attributes
+    assert expected["cost_source"] == "portal"
     assert expected["billing_period_start"] == "2026-12-01"
+    assert expected["cost_to_date"] == 16.08
     assert expected["completed_days"] == 8
+    assert expected["first_day"] == "2026-12-01"
+    assert expected["latest_day"] == "2026-12-08"
+    assert expected["covers_billing_period"] is True
+
+
+def test_gas_billing_period_cost_uses_the_portal_total() -> None:
+    """Live case: supply-only gas days are incomplete, but the portal has $10."""
+    gas = {"accountServiceId": 1, "serviceType": "Gas", "siteIdentifier": "M1"}
+    coordinator = _BillingCoordinator(
+        "2026-12-02", _days("2026-10-01", "2026-11-01"), [], service=gas
+    )
+    coordinator.data["service_data"]["1"]["billing_period"] = (
+        client_module.build_billing_period_summary(
+            {
+                "data": {
+                    "totalCost": 10.0,
+                    "from": "2026-12-01T00:00:00",
+                    "to": "2026-12-07T00:00:00",
+                }
+            }
+        )
+    )
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 7
+    assert sensors["cost"].native_value == 10.0
+    assert sensors["cost"].extra_state_attributes["daily_cost_total"] == 0.0
+    assert sensors["expected"].native_value == 42.86
+
+
+def test_billing_period_cost_without_a_portal_total_sums_daily_rows() -> None:
+    """A portal period without a total keeps the daily cost rows."""
+    coordinator = _BillingCoordinator(
+        "2026-12-02",
+        _days("2026-12-01", "2026-12-04"),
+        _days("2026-12-01", "2026-12-04"),
+    )
+    coordinator.data["service_data"]["1"]["billing_period"] = {
+        "start": "2026-12-01",
+        "end": "2026-12-04",
+        "days": 4,
+        "total_cost": None,
+    }
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["cost"].native_value == 4.0
+    assert sensors["cost"].extra_state_attributes["cost_source"] == "daily_cost_rows"
+    assert (
+        sensors["expected"].extra_state_attributes["cost_source"] == "daily_cost_rows"
+    )
 
 
 def test_billing_period_from_portal_without_an_end_has_no_days() -> None:

@@ -38,6 +38,7 @@ GloBirdClient = api.GloBirdClient
 build_cost_summary = api.build_cost_summary
 build_billing_period_projection = api.build_billing_period_projection
 build_billing_period_summary = api.build_billing_period_summary
+project_portal_billing_period = api.project_portal_billing_period
 build_gas_reading_summary = api.build_gas_reading_summary
 build_latest_data_status = api.build_latest_data_status
 build_usage_summary = api.build_usage_summary
@@ -1916,3 +1917,22 @@ def test_usage_cost_summary_request_path() -> None:
         "/api/transaction/getaccountserviceusagecostsummary/"
         "?accountId=1&accountServiceId=10&identifier=NMI+1"
     )
+
+
+def test_portal_billing_period_projection() -> None:
+    """The projection uses the portal's period total and day count."""
+    summary = build_billing_period_summary(_POWER_USAGE_COST_SUMMARY)
+
+    assert project_portal_billing_period(summary) == {
+        "billing_period_start": "2026-12-01",
+        "cost_to_date": 16.08,
+        "projected_cost": 60.3,
+        "completed_days": 8,
+        "period_days": 30,
+        "first_day": "2026-12-01",
+        "latest_day": "2026-12-08",
+    }
+    no_days = project_portal_billing_period({"start": "2026-12-01", "total_cost": 0})
+    assert no_days["projected_cost"] is None
+    assert no_days["first_day"] is None
+    assert project_portal_billing_period(None)["cost_to_date"] is None

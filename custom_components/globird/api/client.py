@@ -1230,6 +1230,35 @@ def build_billing_period_summary(
     ).model_dump(mode="json")
 
 
+def project_portal_billing_period(
+    billing_period: dict[str, Any] | None,
+    *,
+    period_days: int = 30,
+) -> dict[str, Any]:
+    """Project billing-period cost from the portal's period total.
+
+    Uses the portal's ``totalCost`` rather than the daily cost rows: some
+    plans settle allowances over the whole period (for example free
+    off-peak usage up to an average of 50 kWh a day), which the daily rows
+    charge day by day. Same shape as ``build_billing_period_projection``.
+    """
+    period = billing_period or {}
+    days = period.get("days") or 0
+    total = _as_float(period.get("total_cost"))
+    projected = total / days * period_days if total is not None and days else None
+    return BillingPeriodProjection.model_validate(
+        {
+            "billing_period_start": period.get("start"),
+            "cost_to_date": _round(total, 2),
+            "projected_cost": _round(projected, 2),
+            "completed_days": days,
+            "period_days": period_days,
+            "first_day": period.get("start") if days else None,
+            "latest_day": period.get("end") if days else None,
+        }
+    ).model_dump(mode="json")
+
+
 def build_weather_summary(weather_payload: dict[str, Any] | None) -> dict[str, Any]:
     """Build a compact weather summary."""
     rows = _payload_data(weather_payload)

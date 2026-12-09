@@ -46,6 +46,7 @@ from .client import (
     build_billing_period_projection,
     build_latest_data_status,
     cost_attributes,
+    project_portal_billing_period,
     service_id,
     usage_attributes,
 )
@@ -2374,9 +2375,19 @@ class GloBirdExpectedMonthlyCostSensor(GloBirdServiceBaseSensor):
     sensor_state_class = None
 
     def _projection(self) -> dict[str, Any]:
-        """Return the projection over the processed billing-period window."""
+        """Return the projection over the processed billing-period window.
+
+        Uses the portal's period cost when it has one, as *Billing Period
+        Cost* does, and the daily cost rows otherwise.
+        """
         detail = self._service_detail()
         window = _billing_period_window(self.coordinator.data or {}, detail)
+        if _portal_total_cost(detail) is not None:
+            return {
+                **project_portal_billing_period(detail["billing_period"]),
+                "cost_source": "portal",
+                "covers_billing_period": window["covers_billing_period"],
+            }
         bounds = _window_dates(window)
         return {
             **build_billing_period_projection(
@@ -2385,6 +2396,7 @@ class GloBirdExpectedMonthlyCostSensor(GloBirdServiceBaseSensor):
                 first_day=bounds[0] if bounds else None,
                 last_day=bounds[1] if bounds else None,
             ),
+            "cost_source": "daily_cost_rows",
             "covers_billing_period": window["covers_billing_period"],
         }
 
@@ -2446,6 +2458,20 @@ def _portal_billing_period(detail: dict[str, Any]) -> tuple[date, date | None] |
     if start is None:
         return None
     return start, _parse_portal_day(period.get("end"))
+
+
+def _portal_total_cost(detail: dict[str, Any]) -> float | None:
+    """Return the portal's cost for the current billing period, if it has one.
+
+    This is the app's *Cost So Far*. It can be lower than the sum of the
+    daily cost rows: plans that allow, for example, free off-peak usage up
+    to an average of 50 kWh a day charge the excess in the daily rows but
+    settle it over the whole period.
+    """
+    if _portal_billing_period(detail) is None:
+        return None
+    total = detail["billing_period"].get("total_cost")
+    return float(total) if isinstance(total, (int, float)) else None
 
 
 def _service_billing_period_start(
@@ -2664,9 +2690,8 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
         tzinfo = dt_util.now().tzinfo or UTC
         return datetime.combine(start, dt_time.min, tzinfo=tzinfo)
 
-    @property
-    def native_value(self) -> Any:
-        """Return net cost over the processed billing-period window."""
+    def _daily_cost_total(self) -> float | None:
+        """Return the sum of the daily cost rows in the billing-period window."""
         detail = self._service_detail()
         data = self.coordinator.data or {}
         cost_summary = detail.get("cost_summary") or {}
@@ -2684,6 +2709,16 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
         return round(total, 2)
 
     @property
+    def native_value(self) -> Any:
+        """Return the billing period's cost so far.
+
+        The portal's period cost (the app's *Cost So Far*) when available,
+        otherwise the sum of the daily cost rows in the window.
+        """
+        portal = _portal_total_cost(self._service_detail())
+        return round(portal, 2) if portal is not None else self._daily_cost_total()
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return billing period cost attributes and the portal's own totals."""
         attrs = self._service_attrs()
@@ -2693,6 +2728,12 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
         period = period if isinstance(period, dict) else {}
         attrs.update(
             {
+                "cost_source": (
+                    "portal"
+                    if _portal_total_cost(detail) is not None
+                    else "daily_cost_rows"
+                ),
+                "daily_cost_total": self._daily_cost_total(),
                 "portal_total_cost": period.get("total_cost"),
                 "portal_total_usage": period.get("total_usage"),
                 "portal_total_feed_in_cost": period.get("total_feed_in_cost"),
