@@ -219,6 +219,35 @@ class BillingPeriodProjection(ApiModel):
         return _coerce_optional_float(value)
 
 
+class BillingPeriodSummary(ApiModel):
+    """Current billing period of a service, as the GloBird app shows it.
+
+    From ``getaccountserviceusagecostsummary``: ``start`` and ``end`` are the
+    portal's ``from`` and ``to`` days and ``days`` counts them inclusively,
+    as the app's *Number Of Days* does.
+    """
+
+    start: str | None = None
+    end: str | None = None
+    days: int = Field(default=0, ge=0)
+    total_cost: float | None = None
+    total_usage: float | None = None
+    total_feed_in_cost: float | None = None
+    total_feed_in_quantity: float | None = None
+    is_upward_usage_adjustment: bool | None = None
+
+    @field_validator(
+        "total_cost",
+        "total_usage",
+        "total_feed_in_cost",
+        "total_feed_in_quantity",
+        mode="before",
+    )
+    @classmethod
+    def _validate_floats(cls, value: object) -> float | None:
+        return _coerce_optional_float(value)
+
+
 class CostSummary(ApiModel):
     """Validated service cost summary including grid import and solar export splits."""
 

@@ -250,11 +250,13 @@ def _day_reset_timestamp(value: Any) -> datetime | None:
 
 
 def _billing_period_completed_days(
-    data: dict[str, Any],
+    start: date | None,
     today: date | None = None,
 ) -> int | None:
-    """Return completed billing-period days using the local HA date."""
-    start = _billing_period_start(data)
+    """Return calendar days since the billing period start, excluding today.
+
+    Uses Home Assistant's local date.
+    """
     if start is None:
         return None
     return max(0, ((today or _local_today()) - start).days)
@@ -2055,7 +2057,9 @@ class GloBirdBillingPeriodRegisterSensor(GloBirdServiceBaseSensor):
     @property
     def last_reset(self) -> datetime | None:
         """Return midnight on the billing period start date."""
-        start = _billing_period_start(self.coordinator.data or {})
+        start = _service_billing_period_start(
+            self.coordinator.data or {}, self._service_detail()
+        )
         if start is None:
             return None
         tzinfo = dt_util.now().tzinfo or UTC
@@ -2075,7 +2079,10 @@ class GloBirdBillingPeriodRegisterSensor(GloBirdServiceBaseSensor):
         """Return the register's usage in the processed billing-period window."""
         if (
             self._register() is None
-            or _billing_period_start(self.coordinator.data or {}) is None
+            or _service_billing_period_start(
+                self.coordinator.data or {}, self._service_detail()
+            )
+            is None
         ):
             return None
         return round(self._usage()[0], 3)
@@ -2374,7 +2381,7 @@ class GloBirdExpectedMonthlyCostSensor(GloBirdServiceBaseSensor):
         return {
             **build_billing_period_projection(
                 (detail.get("cost_summary") or {}).get("daily_totals"),
-                _billing_period_start(self.coordinator.data or {}),
+                _service_billing_period_start(self.coordinator.data or {}, detail),
                 first_day=bounds[0] if bounds else None,
                 last_day=bounds[1] if bounds else None,
             ),
@@ -2430,24 +2437,54 @@ def _row_days(rows: Any, date_key: str) -> set[date]:
     return days
 
 
+def _portal_billing_period(detail: dict[str, Any]) -> tuple[date, date | None] | None:
+    """Return the portal's current billing period start and end for a service."""
+    period = detail.get("billing_period")
+    if not isinstance(period, dict):
+        return None
+    start = _parse_portal_day(period.get("start"))
+    if start is None:
+        return None
+    return start, _parse_portal_day(period.get("end"))
+
+
+def _service_billing_period_start(
+    data: dict[str, Any], detail: dict[str, Any]
+) -> date | None:
+    """Return a service's billing period start: the portal's, else the invoice's."""
+    portal = _portal_billing_period(detail)
+    return portal[0] if portal else _billing_period_start(data)
+
+
 def _billing_period_window(
     data: dict[str, Any], detail: dict[str, Any]
 ) -> dict[str, Any]:
     """Return the processed part of a service's current billing period.
 
     Every billing-period sensor of a service sums the same days, so cost,
-    register usage and the day count always agree:
+    register usage and the day count always agree.
 
-    - ``data_start`` is the period start, or the first day the portal still
-      returns when its data window (about 31 days) starts later; then
-      ``covers_billing_period`` is false.
-    - ``data_end`` is the latest day with complete cost data and, for
-      electricity, usage data, so a day is counted once both have arrived.
-    - ``days`` counts ``data_start`` to ``data_end`` inclusive.
+    The period comes from the portal's usage cost summary, as in the GloBird
+    app: ``data_start`` and ``data_end`` are its ``from`` and ``to`` days and
+    ``days`` counts them inclusively (``billing_period_source: portal``).
+
+    When that summary is unavailable, the period starts on the latest
+    invoice's issue date (``billing_period_source: invoice_issue_date``),
+    which can differ from the real start by a few days. ``data_start`` is
+    then the start or the first day the portal still returns, and
+    ``data_end`` the latest day with complete cost and, for electricity,
+    usage data.
+
+    ``covers_billing_period`` is false when the daily rows the integration
+    sums (about the last 31 days) begin after the period start.
     """
-    start = _billing_period_start(data)
+    portal = _portal_billing_period(detail)
+    start = portal[0] if portal else _billing_period_start(data)
     window: dict[str, Any] = {
         "billing_period_start": start.isoformat() if start else None,
+        "billing_period_source": (
+            "portal" if portal else "invoice_issue_date" if start else None
+        ),
         "data_start": None,
         "data_end": None,
         "days": 0,
@@ -2466,13 +2503,25 @@ def _billing_period_window(
                 usage_days |= _row_days(register.get("daily"), "readDate")
         sources.append(usage_days)
     sources = [days for days in sources if days]
-    if not sources:
+    earliest = max(min(days) for days in sources) if sources else None
+    window["covers_billing_period"] = earliest is not None and earliest <= start
+
+    if portal:
+        end = portal[1]
+        if end is not None and end >= start:
+            window.update(
+                {
+                    "data_start": start.isoformat(),
+                    "data_end": end.isoformat(),
+                    "days": (end - start).days + 1,
+                }
+            )
         return window
 
-    earliest = max(min(days) for days in sources)
+    if earliest is None:
+        return window
     data_start = max(start, earliest)
     data_end = min(max(days) for days in sources)
-    window["covers_billing_period"] = earliest <= start
     if data_end < data_start:
         return window
     window.update(
@@ -2533,17 +2582,21 @@ class GloBirdBillingPeriodDaysSensor(GloBirdServiceBaseSensor):
         excluding today.
         """
         data = self.coordinator.data or {}
-        if _billing_period_start(data) is None:
+        detail = self._service_detail()
+        if _service_billing_period_start(data, detail) is None:
             return None
-        return _billing_period_window(data, self._service_detail())["days"]
+        return _billing_period_window(data, detail)["days"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return billing period attributes."""
         attrs = self._service_attrs()
         data = self.coordinator.data or {}
-        attrs.update(_billing_period_window(data, self._service_detail()))
-        attrs["elapsed_days"] = _billing_period_completed_days(data)
+        detail = self._service_detail()
+        attrs.update(_billing_period_window(data, detail))
+        attrs["elapsed_days"] = _billing_period_completed_days(
+            _service_billing_period_start(data, detail)
+        )
         return attrs
 
 
@@ -2603,7 +2656,9 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
     @property
     def last_reset(self) -> datetime | None:
         """Return midnight on the billing period start date."""
-        start = _billing_period_start(self.coordinator.data or {})
+        start = _service_billing_period_start(
+            self.coordinator.data or {}, self._service_detail()
+        )
         if start is None:
             return None
         tzinfo = dt_util.now().tzinfo or UTC
@@ -2618,7 +2673,7 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
         daily_totals = cost_summary.get("daily_totals", [])
         if not daily_totals:
             return 0.0 if detail else None
-        if _billing_period_start(data) is None:
+        if _service_billing_period_start(data, detail) is None:
             return cost_summary.get("total_amount")
         total, _days = _sum_in_window(
             daily_totals,
@@ -2630,10 +2685,19 @@ class GloBirdBillingPeriodCostSensor(GloBirdServiceBaseSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return billing period cost attributes."""
+        """Return billing period cost attributes and the portal's own totals."""
         attrs = self._service_attrs()
+        detail = self._service_detail()
+        attrs.update(_billing_period_window(self.coordinator.data or {}, detail))
+        period = detail.get("billing_period")
+        period = period if isinstance(period, dict) else {}
         attrs.update(
-            _billing_period_window(self.coordinator.data or {}, self._service_detail())
+            {
+                "portal_total_cost": period.get("total_cost"),
+                "portal_total_usage": period.get("total_usage"),
+                "portal_total_feed_in_cost": period.get("total_feed_in_cost"),
+                "portal_total_feed_in_quantity": period.get("total_feed_in_quantity"),
+            }
         )
         return attrs
 

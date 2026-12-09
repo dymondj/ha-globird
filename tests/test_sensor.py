@@ -277,7 +277,9 @@ def test_billing_period_days_uses_home_assistant_local_date(monkeypatch: Any) ->
         lambda: datetime(2026, 7, 2, 0, 30, tzinfo=local_tz),
     )
 
-    assert sensor._billing_period_completed_days(data) == 0
+    assert (
+        sensor._billing_period_completed_days(sensor._billing_period_start(data)) == 0
+    )
 
     monkeypatch.setattr(
         sensor.dt_util,
@@ -285,7 +287,9 @@ def test_billing_period_days_uses_home_assistant_local_date(monkeypatch: Any) ->
         lambda: datetime(2026, 7, 3, 0, 30, tzinfo=local_tz),
     )
 
-    assert sensor._billing_period_completed_days(data) == 1
+    assert (
+        sensor._billing_period_completed_days(sensor._billing_period_start(data)) == 1
+    )
 
 
 def test_zerohero_status_reports_latest_complete_result() -> None:
@@ -1690,7 +1694,7 @@ def test_energy_dashboard_sensors_and_external_statistics(monkeypatch: Any) -> N
     assert sensor._refresh_status_attrs(summary_data)["refresh_error"] is None
     assert sensor._parse_portal_day("   ") is None
     assert sensor._day_reset_timestamp(None) is None
-    assert sensor._billing_period_completed_days({}) is None
+    assert sensor._billing_period_completed_days(None) is None
     assert sensor._service_name_suffix({}) == "unknown"
     assert sensor._safe_statistic_id("!!!", "!!!") == "service"
     assert sensor._safe_statistic_id("", "123") == "svc_123"
@@ -2940,3 +2944,94 @@ def test_billing_period_window_skips_malformed_registers() -> None:
     coordinator.data["dashboard"] = {"data": {"lastestInvoice": {}}}
     assert sensors["days"].native_value is None
     assert sensors["days"].extra_state_attributes["elapsed_days"] is None
+
+
+def test_billing_period_uses_the_portal_period_over_the_invoice_date(
+    monkeypatch: Any,
+) -> None:
+    """Live case: the invoice was issued 2 December but the period began 1 December."""
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        sensor.dt_util, "now", lambda: datetime(2026, 12, 9, 9, 0, tzinfo=local_tz)
+    )
+    coordinator = _BillingCoordinator(
+        "2026-12-02T00:00:00",
+        _days("2026-11-25", "2026-12-08"),
+        _days("2026-11-25", "2026-12-08"),
+    )
+    detail = coordinator.data["service_data"]["1"]
+    detail["billing_period"] = client_module.build_billing_period_summary(
+        {
+            "data": {
+                "totalCost": 16.08,
+                "totalUsage": 302.93,
+                "totalFeedInCost": -0.68,
+                "totalFeedInQuantity": 58.21,
+                "from": "2026-12-01T00:00:00",
+                "to": "2026-12-08T00:00:00",
+            }
+        }
+    )
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 8
+    days_attrs = sensors["days"].extra_state_attributes
+    assert days_attrs["billing_period_source"] == "portal"
+    assert days_attrs["billing_period_start"] == "2026-12-01"
+    assert days_attrs["covers_billing_period"] is True
+    assert days_attrs["elapsed_days"] == 8
+    assert sensors["start"].native_value.isoformat() == "2026-12-01"
+    assert sensors["end"].native_value.isoformat() == "2026-12-08"
+    assert sensors["cost"].native_value == 8.0
+    assert sensors["cost"].last_reset.date().isoformat() == "2026-12-01"
+    cost_attrs = sensors["cost"].extra_state_attributes
+    assert cost_attrs["portal_total_cost"] == 16.08
+    assert cost_attrs["portal_total_usage"] == 302.93
+    assert cost_attrs["portal_total_feed_in_cost"] == -0.68
+    assert cost_attrs["portal_total_feed_in_quantity"] == 58.21
+    assert sensors["register"].native_value == 16.0
+    assert sensors["register"].last_reset.date().isoformat() == "2026-12-01"
+    expected = sensors["expected"].extra_state_attributes
+    assert expected["billing_period_start"] == "2026-12-01"
+    assert expected["completed_days"] == 8
+
+
+def test_billing_period_from_portal_without_an_end_has_no_days() -> None:
+    """A period that has started but has no data yet counts no days."""
+    coordinator = _BillingCoordinator(
+        "2026-12-02",
+        _days("2026-11-25", "2026-11-30"),
+        _days("2026-11-25", "2026-11-30"),
+    )
+    coordinator.data["service_data"]["1"]["billing_period"] = {
+        "start": "2026-12-01",
+        "end": None,
+    }
+    sensors = _billing_sensors(coordinator)
+
+    assert sensors["days"].native_value == 0
+    assert sensors["start"].native_value is None
+    assert sensors["cost"].native_value == 0.0
+    assert sensors["cost"].extra_state_attributes["portal_total_cost"] is None
+    assert sensors["days"].extra_state_attributes["billing_period_source"] == "portal"
+
+
+def test_billing_period_falls_back_to_the_invoice_date() -> None:
+    """Without the portal period the invoice issue date starts the period."""
+    coordinator = _BillingCoordinator(
+        "2026-12-02",
+        _days("2026-11-25", "2026-12-08"),
+        _days("2026-11-25", "2026-12-08"),
+    )
+    coordinator.data["service_data"]["1"]["billing_period"] = "not a summary"
+    sensors = _billing_sensors(coordinator)
+
+    attrs = sensors["days"].extra_state_attributes
+    assert attrs["billing_period_source"] == "invoice_issue_date"
+    assert attrs["billing_period_start"] == "2026-12-02"
+    assert sensors["days"].native_value == 7
+
+    coordinator.data["service_data"]["1"]["billing_period"] = {"start": None}
+    assert sensors["days"].native_value == 7
+    coordinator.data["dashboard"] = {}
+    assert sensors["days"].extra_state_attributes["billing_period_source"] is None

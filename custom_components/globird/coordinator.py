@@ -20,6 +20,7 @@ from .client import (
     GloBirdAuthError,
     GloBirdClient,
     all_services_ready_for_day,
+    build_billing_period_summary,
     build_cost_summary,
     build_gas_reading_summary,
     build_global_summary,
@@ -48,6 +49,9 @@ _LOGGER = logging.getLogger(__name__)
 def _is_expected_optional_fetch_failure(key: str, err: Exception) -> bool:
     """Return whether an optional endpoint failure is expected and non-critical."""
     message = str(err)
+    if key == "usage_cost_summary":
+        # Services without cost data in the current period (new or closed).
+        return "No cost data found" in message
     return key == "service_status" and "Unable to get AccountServiceStatus" in message
 
 
@@ -461,6 +465,19 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cache,
             )
 
+        usage_cost_summary = None
+        account_id = service.get("accountId")
+        if identifier and account_id and account_service_id:
+            usage_cost_summary = await self._fetch_optional(
+                "usage_cost_summary",
+                lambda: self.client.get_account_service_usage_cost_summary(
+                    account_id=account_id,
+                    account_service_id=account_service_id,
+                    identifier=str(identifier),
+                ),
+                cache,
+            )
+
         weather = None
         post_code = service.get("postCode")
         if post_code and account_service_id:
@@ -490,6 +507,8 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cost": cost,
             "cost_summary": cost_summary,
             "latest_data_status": build_latest_data_status(usage_summary, cost_summary),
+            "usage_cost_summary": usage_cost_summary,
+            "billing_period": build_billing_period_summary(usage_cost_summary),
             "weather": weather,
             "weather_summary": build_weather_summary(weather),
         }

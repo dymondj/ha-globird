@@ -107,13 +107,13 @@ Go to **Settings > Dashboards > Energy** to configure usage and cost tracking:
 
 ### How the billing period is calculated
 
-The portal does not report billing period dates, so the current billing period starts on the latest invoice's issue date. An issue time with a UTC offset is converted to your Home Assistant time zone first. *Billing Period Cost*, *Billing Period Days*, *Expected Monthly Cost* and the *Billing Period `<register>`* sensors of a service all count the same days:
+Each service's current billing period comes from the same portal summary the GloBird app uses (`getaccountserviceusagecostsummary`). Its `from` and `to` days are **Billing Period Data Start** and **Billing Period Data End**, and **Billing Period Days** counts them inclusively, as the app's *Number Of Days* does. `to` is the latest day the portal has data for, so it is usually yesterday or the day before. *Billing Period Cost*, *Expected Monthly Cost* and the *Billing Period `<register>`* sensors of a service all count the same days:
 
-- **Data Start** is the billing period start, or the first day the portal still returns if its window of about 31 days starts later. Then the `covers_billing_period` attribute is `false`, and the totals leave out the earliest days of the period.
-- **Data End** is the latest day with complete cost data and, for electricity, usage data. A day that has usage but no cost yet is counted once its cost arrives.
+- **Billing Period Cost** adds up the daily cost rows from Data Start to Data End. Its `portal_total_cost`, `portal_total_usage`, `portal_total_feed_in_cost` and `portal_total_feed_in_quantity` attributes show the portal's own totals for the period, the figures the app shows as *Cost So Far*.
 - **Expected Monthly Cost** = cost from Data Start to Data End ÷ the number of those days × 30.
+- The integration reads about the last 31 days of daily rows. If the billing period started earlier, `covers_billing_period` is `false` and the summed totals leave out the earliest days.
 
-Every sensor lists the window in its `billing_period_start`, `data_start`, `data_end`, `days` and `covers_billing_period` attributes.
+If the portal summary is unavailable, the period starts on the latest invoice's issue date instead, which can be a few days after the real start. The `billing_period_source` attribute is `portal` or `invoice_issue_date`. Every billing-period sensor lists the window in its `billing_period_start`, `billing_period_source`, `data_start`, `data_end`, `days` and `covers_billing_period` attributes.
 
 ### How usage registers are counted
 

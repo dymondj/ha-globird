@@ -264,10 +264,23 @@ def test_diagnostics_retains_controlled_load_and_cost_evidence() -> None:
                 "usage_summary": client.build_usage_summary(usage),
                 "cost": cost,
                 "cost_summary": client.build_cost_summary(cost),
+                "billing_period": client.build_billing_period_summary(
+                    {
+                        "data": {
+                            "totalCost": 16.08,
+                            "from": "2026-12-01T00:00:00",
+                            "to": "2026-12-08T00:00:00",
+                        }
+                    }
+                ),
             }
         }
     }
     service = diagnostics._diagnostics_data(data)["service_data"]["service_1"]
+    assert service["billing_period"]["start"] == "2026-12-01"
+    assert service["billing_period"]["end"] == "2026-12-08"
+    assert service["billing_period"]["days"] == 8
+    assert service["billing_period"]["total_cost"] == 16.08
 
     usage_summary = service["usage_summary"]
     assert usage_summary["total_controlled_load"] == 6.5

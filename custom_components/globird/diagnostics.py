@@ -322,6 +322,17 @@ def _service_diagnostics(service_ref: str, detail: dict[str, Any]) -> dict[str, 
         "usage_summary": _usage_summary(_mapping(detail.get("usage_summary"))),
         "usage_register_inventory": _usage_inventory(detail.get("usage")),
         "cost_summary": _cost_summary(_mapping(detail.get("cost_summary"))),
+        "billing_period": _fields(
+            detail.get("billing_period"),
+            "start",
+            "end",
+            "days",
+            "total_cost",
+            "total_usage",
+            "total_feed_in_cost",
+            "total_feed_in_quantity",
+            "is_upward_usage_adjustment",
+        ),
         "cost_category_inventory": _cost_inventory(detail.get("cost")),
         "gas_reading_summary": {
             **_fields(

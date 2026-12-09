@@ -794,3 +794,68 @@ def test_meter_payload_without_row_list_is_skipped_when_merging() -> None:
 
     assert detail["usage"]["data"] == _METER_USAGE["time-of-use"]
     assert detail["usage"]["success"] is False
+
+
+def test_service_detail_includes_portal_billing_period() -> None:
+    """The usage cost summary is fetched per service and parsed."""
+
+    class FakeClient(_TwoMeterClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.summary_calls: list[dict[str, Any]] = []
+
+        async def get_account_service_usage_cost_summary(
+            self, **kwargs: Any
+        ) -> dict[str, Any]:
+            self.summary_calls.append(kwargs)
+            return {
+                "data": {
+                    "totalCost": 10.0,
+                    "from": "2026-12-01T00:00:00",
+                    "to": "2026-12-07T00:00:00",
+                },
+                "success": True,
+            }
+
+    client = FakeClient()
+    instance = object.__new__(coordinator.GloBirdCoordinator)
+    instance.client = client
+    detail = asyncio.run(
+        instance._fetch_service_detail(
+            {
+                "accountId": 5,
+                "accountServiceId": 12,
+                "siteIdentifier": "NMI-POWER",
+                "serviceType": "Power",
+            },
+            None,
+            None,
+            {},
+        )
+    )
+
+    assert client.summary_calls == [
+        {"account_id": 5, "account_service_id": 12, "identifier": "NMI-POWER"}
+    ]
+    assert detail["usage_cost_summary"]["data"]["totalCost"] == 10.0
+    assert detail["billing_period"]["start"] == "2026-12-01"
+    assert detail["billing_period"]["end"] == "2026-12-07"
+    assert detail["billing_period"]["days"] == 7
+
+
+def test_service_detail_without_account_id_skips_billing_period() -> None:
+    """Services without an account ID keep an empty billing period."""
+    detail = _fetch_two_meter_detail(_TwoMeterClient())
+
+    assert detail["usage_cost_summary"] is None
+    assert detail["billing_period"]["start"] is None
+
+
+def test_no_cost_data_for_billing_period_is_expected() -> None:
+    """Services with no cost in the current period log at debug level."""
+    assert coordinator._is_expected_optional_fetch_failure(
+        "usage_cost_summary", RuntimeError("No cost data found for account id: 1")
+    )
+    assert not coordinator._is_expected_optional_fetch_failure(
+        "usage_cost_summary", RuntimeError("timeout")
+    )

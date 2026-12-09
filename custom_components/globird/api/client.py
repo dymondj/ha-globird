@@ -12,6 +12,7 @@ import re
 from datetime import UTC, date, datetime, time, timedelta
 from http.cookies import SimpleCookie
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 from cryptography.hazmat.primitives import hashes
@@ -22,6 +23,7 @@ from yarl import URL
 from ..const import BASE_URL, DEFAULT_USAGE_DAYS, SENSITIVE_KEYS
 from .models import (
     BillingPeriodProjection,
+    BillingPeriodSummary,
     CostSummary,
     GasReadingSummary,
     LatestDataStatus,
@@ -1197,6 +1199,37 @@ def build_billing_period_projection(
     ).model_dump(mode="json")
 
 
+def build_billing_period_summary(
+    payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a service's current billing period from its usage cost summary.
+
+    The GloBird app counts the period's days as
+    ``dayjs(to).diff(dayjs(from), 'day') + 1``; ``to`` is the latest day the
+    portal has data for, not today.
+    """
+    data = _payload_data(payload)
+    data = data if isinstance(data, dict) else {}
+    start = _parse_date(data.get("from"))
+    end = _parse_date(data.get("to"))
+    days = (end - start).days + 1 if start and end and end >= start else 0
+    adjustment = data.get("isUpwardUsageAdjustment")
+    return BillingPeriodSummary.model_validate(
+        {
+            "start": start.isoformat() if start else None,
+            "end": end.isoformat() if end else None,
+            "days": days,
+            "total_cost": data.get("totalCost"),
+            "total_usage": data.get("totalUsage"),
+            "total_feed_in_cost": data.get("totalFeedInCost"),
+            "total_feed_in_quantity": data.get("totalFeedInQuantity"),
+            "is_upward_usage_adjustment": (
+                adjustment if isinstance(adjustment, bool) else None
+            ),
+        }
+    ).model_dump(mode="json")
+
+
 def build_weather_summary(weather_payload: dict[str, Any] | None) -> dict[str, Any]:
     """Build a compact weather summary."""
     rows = _payload_data(weather_payload)
@@ -1574,6 +1607,29 @@ class GloBirdClient:
                 "to": to_dash,
                 "isSmart": is_smart,
             },
+        )
+
+    async def get_account_service_usage_cost_summary(
+        self,
+        *,
+        account_id: int | str,
+        account_service_id: int | str,
+        identifier: str,
+    ) -> dict[str, Any]:
+        """Fetch the current billing period's dates and totals for a service.
+
+        The GloBird app reads its billing period (``from``/``to``) and
+        *Cost So Far* from this endpoint.
+        """
+        query = urlencode(
+            {
+                "accountId": account_id,
+                "accountServiceId": account_service_id,
+                "identifier": identifier,
+            }
+        )
+        return await self._request_json(
+            "GET", f"/api/transaction/getaccountserviceusagecostsummary/?{query}"
         )
 
     async def get_weather_data(

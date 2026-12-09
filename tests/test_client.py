@@ -37,6 +37,7 @@ GloBirdAuthError = api.GloBirdAuthError
 GloBirdClient = api.GloBirdClient
 build_cost_summary = api.build_cost_summary
 build_billing_period_projection = api.build_billing_period_projection
+build_billing_period_summary = api.build_billing_period_summary
 build_gas_reading_summary = api.build_gas_reading_summary
 build_latest_data_status = api.build_latest_data_status
 build_usage_summary = api.build_usage_summary
@@ -1842,3 +1843,76 @@ def test_usage_summary_keeps_identical_intervals_from_different_meters() -> None
 
     assert usage["latest_day_usage"] == 2.0
     assert usage["latest_intervals"] == [1.0, 1.0]
+
+
+# Live response shapes from getaccountserviceusagecostsummary (2026-12-09).
+_POWER_USAGE_COST_SUMMARY = {
+    "data": {
+        "totalCost": 16.08,
+        "totalUsage": 302.93,
+        "totalFeedInCost": -0.68,
+        "totalFeedInQuantity": 58.21,
+        "from": "2026-12-01T00:00:00",
+        "to": "2026-12-08T00:00:00",
+        "isUpwardUsageAdjustment": False,
+    },
+    "message": None,
+    "success": True,
+}
+
+
+def test_billing_period_summary_counts_from_and_to_inclusively() -> None:
+    """Days match the GloBird app: ``to - from + 1``."""
+    assert build_billing_period_summary(_POWER_USAGE_COST_SUMMARY) == {
+        "start": "2026-12-01",
+        "end": "2026-12-08",
+        "days": 8,
+        "total_cost": 16.08,
+        "total_usage": 302.93,
+        "total_feed_in_cost": -0.68,
+        "total_feed_in_quantity": 58.21,
+        "is_upward_usage_adjustment": False,
+    }
+
+
+def test_billing_period_summary_handles_missing_or_reversed_dates() -> None:
+    """A missing payload or an end before the start has no days."""
+    empty = build_billing_period_summary(None)
+    assert empty["start"] is None
+    assert empty["days"] == 0
+    assert empty["is_upward_usage_adjustment"] is None
+
+    reversed_dates = build_billing_period_summary(
+        {
+            "data": {
+                "from": "2026-12-08",
+                "to": "2026-12-01",
+                "totalCost": "bad",
+                "isUpwardUsageAdjustment": "no",
+            }
+        }
+    )
+    assert reversed_dates["days"] == 0
+    assert reversed_dates["total_cost"] is None
+    assert reversed_dates["is_upward_usage_adjustment"] is None
+    assert build_billing_period_summary({"data": []})["end"] is None
+
+
+def test_usage_cost_summary_request_path() -> None:
+    """The billing-period summary is a GET with the service's identifiers."""
+    session = FakeSession([(200, _POWER_USAGE_COST_SUMMARY)])
+    client = GloBirdClient(session=session, base_url="https://example.test")
+
+    result = asyncio.run(
+        client.get_account_service_usage_cost_summary(
+            account_id=1, account_service_id=10, identifier="NMI 1"
+        )
+    )
+
+    assert result["data"]["totalCost"] == 16.08
+    method, url = session.requests[0][0], session.requests[0][1]
+    assert method == "GET"
+    assert url.endswith(
+        "/api/transaction/getaccountserviceusagecostsummary/"
+        "?accountId=1&accountServiceId=10&identifier=NMI+1"
+    )

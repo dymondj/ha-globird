@@ -3,12 +3,18 @@
 
 Usage:
     ./script/query-api --email user@example.com --password 'secret'
+    ./script/query-api --email user@example.com --billing-period
+
+Without --password the password is prompted for, so it stays out of shell
+history. --billing-period prints only the billing-period summaries, with
+account and site identifiers redacted.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 from pathlib import Path
@@ -21,6 +27,154 @@ def _compact(payload: dict[str, Any] | None) -> str:
     if payload is None:
         return "null"
     return json.dumps(payload, indent=2, default=str)[:5000]
+
+
+# Identifiers redacted in --billing-period output, on top of SENSITIVE_KEYS.
+_BILLING_REDACT_KEYS = {"accountId", "accountServiceId", "customerId", "userId"}
+
+
+def _redact(value: Any) -> Any:
+    from custom_components.globird.client import redact_sensitive
+
+    value = redact_sensitive(value)
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: "**REDACTED**" if key in _BILLING_REDACT_KEYS else _redact(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _scrub(text: str, secrets: list[Any]) -> str:
+    """Remove identifier values from error text, which can echo the URL."""
+    for secret in secrets:
+        if secret not in (None, ""):
+            text = text.replace(str(secret), "**REDACTED**")
+    return text
+
+
+async def _get(client: Any, path: str, secrets: list[Any]) -> Any:
+    """Return a GET response, or the scrubbed error text if the request fails."""
+    try:
+        return await client._request_json("GET", path)
+    except Exception as err:  # Report and carry on with the next endpoint.
+        return {"query_api_error": _scrub(str(err), secrets)}
+
+
+async def run_billing_period_query(email: str, password: str) -> int:
+    """Print the endpoints the GloBird app uses for the billing period."""
+    from urllib.parse import urlencode
+
+    from custom_components.globird.client import (
+        GloBirdClient,
+        build_cost_summary,
+        extract_accounts_and_services,
+    )
+
+    client = GloBirdClient()
+    try:
+        current_user = await client.authenticate(email, password)
+        accounts, services = extract_accounts_and_services(current_user)
+        account_ids = sorted(
+            {str(row.get("accountId")) for row in [*accounts, *services]} - {"None"}
+        )
+
+        for number, account_id in enumerate(account_ids, start=1):
+            dashboard = await client.get_dashboard(account_id=account_id)
+            invoice = (dashboard.get("data") or {}).get("lastestInvoice") or {}
+            print(f"# account {number}: dashboard lastestInvoice")
+            print(_compact(_redact(invoice)))
+
+            summary = await _get(
+                client,
+                "/api/transaction/getaccountcostsummary?"
+                + urlencode({"accountId": account_id}),
+                [account_id],
+            )
+            print(f"\n# account {number}: getaccountcostsummary")
+            print(_compact(_redact(summary)))
+
+        for number, service in enumerate(services, start=1):
+            params = {
+                "accountId": service.get("accountId"),
+                "accountServiceId": service.get("accountServiceId"),
+                "identifier": service.get("siteIdentifier"),
+            }
+            summary = await _get(
+                client,
+                "/api/transaction/getaccountserviceusagecostsummary/?"
+                + urlencode(params),
+                list(params.values()),
+            )
+            print(
+                f"\n# service {number} ({service.get('serviceType')}): "
+                "getaccountserviceusagecostsummary"
+            )
+            print(_compact(_redact(summary)))
+
+            # Compare totalCost with the integration's sum of CostDetail rows.
+            data = summary.get("data") if isinstance(summary, dict) else None
+            start = str((data or {}).get("from") or "")[:10].replace("-", "/")
+            end = str((data or {}).get("to") or "")[:10].replace("-", "/")
+            if not (start and end and params["identifier"]):
+                continue
+            try:
+                cost = await client.get_cost_detail(
+                    account_service_id=params["accountServiceId"],
+                    identifier=str(params["identifier"]),
+                    is_smart="gas" not in str(service.get("serviceType")).lower(),
+                    days=62,
+                )
+            except Exception as err:  # Report and carry on.
+                print(f"CostDetail failed: {_scrub(str(err), list(params.values()))}")
+                continue
+            cost_summary = build_cost_summary(cost)
+            rows = cost_summary["daily_totals"]
+            in_period = [row for row in rows if start <= row["date"] <= end]
+            print(
+                f"CostDetail complete days {start}..{end}: {len(in_period)} days, "
+                f"sum {round(sum(row['amount'] for row in in_period), 2)}, "
+                f"latest complete day {rows[-1]['date'] if rows else None}"
+            )
+            # Every row in the period, complete days or not, to explain any
+            # difference from totalCost.
+            all_rows = [
+                row
+                for row in cost_summary["available_daily"]
+                if start <= str(row.get("date") or "")[:10].replace("-", "/") <= end
+            ]
+            by_charge: dict[tuple[str, str], list[float]] = {}
+            by_day: dict[str, list[Any]] = {}
+            for row in all_rows:
+                amount = row.get("amount") or 0.0
+                key = (str(row.get("chargeCategory")), str(row.get("chargeType")))
+                totals = by_charge.setdefault(key, [0.0, 0.0])
+                totals[0] += amount
+                totals[1] += row.get("quantity") or 0.0
+                day = by_day.setdefault(
+                    str(row.get("date")), [0.0, row.get("complete")]
+                )
+                day[0] += amount
+            print(
+                f"All CostDetail rows {start}..{end}: sum {round(sum(r.get('amount') or 0.0 for r in all_rows), 2)}"
+            )
+            for (category, charge_type), (amount, quantity) in sorted(
+                by_charge.items()
+            ):
+                print(
+                    f"  {category} / {charge_type}: amount {round(amount, 2)}, "
+                    f"quantity {round(quantity, 3)}"
+                )
+            for day, (amount, complete) in sorted(by_day.items()):
+                print(f"  {day}: {round(amount, 2)} (complete={complete})")
+        return 0
+    except Exception as err:  # CLI should print actionable error.
+        print(f"query-api failed: {_scrub(str(err), [email])}")
+        return 1
+    finally:
+        await client.close()
 
 
 async def run_query(email: str, password: str) -> int:
@@ -65,9 +219,19 @@ async def run_query(email: str, password: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Query key GloBird API endpoints")
     parser.add_argument("--email", required=True, help="Portal account email")
-    parser.add_argument("--password", required=True, help="Portal account password")
+    parser.add_argument(
+        "--password", help="Portal account password (prompted for when omitted)"
+    )
+    parser.add_argument(
+        "--billing-period",
+        action="store_true",
+        help="Print only the redacted billing-period summaries",
+    )
     args = parser.parse_args()
-    return asyncio.run(run_query(args.email, args.password))
+    password = args.password or getpass.getpass("GloBird password: ")
+    if args.billing_period:
+        return asyncio.run(run_billing_period_query(args.email, password))
+    return asyncio.run(run_query(args.email, password))
 
 
 if __name__ == "__main__":
